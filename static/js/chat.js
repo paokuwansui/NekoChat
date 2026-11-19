@@ -4,9 +4,114 @@
 
 let _storyBubbleId = 0;  // unique ID for story bubbles
 
+// 故事元信息以 AppState.chats 为准：在设置里改完背景后，正在开着的对话立即用新值
+function getStoryMeta(chatId) {
+  const chat = AppState.chats.find(c => c.chat_id === chatId) || null;
+  const tgt = AppState.activeChat.target || {};
+  const pick = (key, fallbackKey) => {
+    if (chat && chat[key] !== undefined && chat[key] !== null) return chat[key];
+    return tgt[fallbackKey] !== undefined && tgt[fallbackKey] !== null ? tgt[fallbackKey] : '';
+  };
+  let chars = [];
+  if (chat && Array.isArray(chat.story_chars) && chat.story_chars.length) {
+    chars = chat.story_chars
+      .map(sc => AppState.characters.find(c => c.id === sc.id))
+      .filter(Boolean);
+  }
+  if (!chars.length) {
+    chars = Array.isArray(tgt._storyChars) && tgt._storyChars.length
+      ? tgt._storyChars
+      : AppState.characters;
+  }
+  return {
+    background: pick('story_background', '_storyBackground'),
+    style: pick('narrative_style', '_narrativeStyle'),
+    title: pick('title', '_storyTitle'),
+    chatBg: pick('chat_background', '_storyBg'),
+    avatar: pick('story_avatar', '_storyAvatar'),
+    chars
+  };
+}
+
 const inputEl = document.getElementById('message-input');
 const sendBtn = document.getElementById('btn-send');
 const atBtn = document.getElementById('btn-at-mention');
+const imageBtn = document.getElementById('btn-image');
+const imageFileInput = document.getElementById('image-file-input');
+const pendingImagesBar = document.getElementById('pending-images');
+const pendingImagesText = document.getElementById('pending-images-text');
+const pendingImagesThumbs = document.getElementById('pending-images-thumbs');
+
+// ── Image attachments ───────────────────────────
+function getPendingImages() {
+  const ac = AppState.activeChat;
+  if (!ac) return [];
+  if (!ac.pendingImages) ac.pendingImages = [];
+  return ac.pendingImages;
+}
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderPendingImages() {
+  const imgs = getPendingImages();
+  if (imgs.length === 0) {
+    pendingImagesBar.classList.add('hidden');
+    pendingImagesThumbs.innerHTML = '';
+    pendingImagesText.textContent = '';
+    return;
+  }
+  pendingImagesBar.classList.remove('hidden');
+  pendingImagesText.textContent = `已选择 ${imgs.length} 张图片`;
+  pendingImagesThumbs.innerHTML = imgs.map((im, i) =>
+    `<img src="${im.url}" class="pending-thumb" data-idx="${i}" title="点击移除">`).join('');
+  pendingImagesThumbs.querySelectorAll('.pending-thumb').forEach(el => {
+    el.addEventListener('click', () => {
+      imgs.splice(parseInt(el.dataset.idx, 10), 1);
+      renderPendingImages();
+    });
+  });
+}
+
+imageBtn.addEventListener('click', () => imageFileInput.click());
+imageFileInput.addEventListener('change', async (e) => {
+  const files = [...e.target.files];
+  for (const f of files) {
+    if (!f.type.startsWith('image/')) continue;
+    try {
+      getPendingImages().push({ name: f.name, url: await fileToDataUrl(f) });
+    } catch (err) { /* skip unreadable file */ }
+  }
+  renderPendingImages();
+  e.target.value = '';
+});
+document.getElementById('btn-clear-images').addEventListener('click', () => {
+  AppState.activeChat.pendingImages = [];
+  renderPendingImages();
+});
+
+// 把本地消息数组转成发往 API 的 messages：
+// 最后一条带图片的用多模态 content 数组，历史只保留文本(附[图片]标记)，避免每轮重发 base64
+function buildApiMessages(msgs, withImagesForLast) {
+  return msgs.map((m, i) => {
+    const imgs = m.images || [];
+    const isLast = i === msgs.length - 1;
+    if (imgs.length && isLast && withImagesForLast) {
+      const parts = [];
+      if (m.content) parts.push({ type: 'text', text: m.content });
+      imgs.forEach(u => parts.push({ type: 'image_url', image_url: { url: u } }));
+      return { role: m.role, content: parts };
+    }
+    const text = m.content || '';
+    return { role: m.role, content: imgs.length ? `${text} [图片]` : text };
+  });
+}
 
 // ── Send Message ────────────────────────────────
 inputEl.addEventListener('keydown', async (e) => {
@@ -23,31 +128,35 @@ sendBtn.addEventListener('click', sendMessage);
 
 async function sendMessage() {
   const message = inputEl.value.trim();
-  if (!message) return;
+  const images = getPendingImages().map(im => im.url);
 
   const ac = AppState.activeChat;
+  const meta = getStoryMeta(ac.chat_id);
   if (!ac.target) {
     showToast('请先选择一个对话nya~', 'error');
     return;
   }
+  if (!message && images.length === 0) return;
   if (!AppState.settings.api_key) {
     openSettings();
     showToast('请先设置API Key nya~', 'error');
     return;
   }
 
-  // Clear input
+  // Clear input + selected images
   inputEl.value = '';
   inputEl.style.height = 'auto';
+  ac.pendingImages = [];
+  renderPendingImages();
   sendBtn.disabled = true;
 
   // Hide welcome
   document.getElementById('welcome-screen').classList.add('hidden');
 
   // Add user message to DOM
-  addMessageToDom('user', message);
+  addMessageToDom('user', message, null, false, images);
   // Sync to state array
-  ac.messages.push({ role: 'user', content: message });
+  ac.messages.push({ role: 'user', content: message, images: images.length ? images : undefined });
 
   // Create new chat if needed
   if (!ac.chat_id) {
@@ -104,14 +213,11 @@ async function sendPrivateMessage(message) {
   streamContent.innerHTML = '<span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span>';
 
   // Build context messages (current user msg is already in ac.messages)
-  const contextMessages = ac.messages.slice(-20).map(m => ({
-    role: m.role,
-    content: m.content
-  }));
+  const ctxN = AppState.settings.context_private ?? 500;
+  const contextMessages = buildApiMessages(ac.messages.slice(-ctxN), true);
 
-  // Inject visible diaries for this character
+  // 可见日记单独传递（不计入上下文条数，由后端放到最前）
   const diaryMsgs = await injectDiaryContext([ac.target.id]);
-  contextMessages.unshift(...diaryMsgs);
 
   try {
     const resp = await fetch('/api/chat/private', {
@@ -122,12 +228,14 @@ async function sendPrivateMessage(message) {
         chat_id: ac.chat_id,
         mode: ac.mode,
         messages: contextMessages,
+        diary_context: diaryMsgs,
         api_key: AppState.settings.api_key,
         base_url: AppState.settings.base_url,
         model: AppState.settings.model,
-        story_background: ac.target._storyBackground,
-        narrative_style: ac.target._narrativeStyle,
-        title: ac.target._storyTitle,
+        api_format: AppState.settings.api_format || 'openai',
+        story_background: meta.background,
+        narrative_style: meta.style,
+        title: meta.title,
         temperature: ac.target.temperature || 0.9
       })
     });
@@ -159,6 +267,9 @@ async function sendPrivateMessage(message) {
             const data = JSON.parse(dataStr);
             if (data.error) {
               streamContent.innerHTML = `<span style="color:var(--error)">${data.error}</span>`;
+              // 必须取消读取，否则 SSE 连接不释放，连接池占满后后续请求会卡住
+              // 释放 SSE 连接（不 await：流未关闭时 cancel 可能长时间不 settle，不能卡住发送流程）
+              try { reader.cancel().catch(() => {}); } catch (e) {}
               return;
             }
             if (data.delta) {
@@ -194,10 +305,11 @@ async function sendPrivateMessage(message) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            messages: ac.messages.slice(-20),
+            messages: ac.messages.slice(-(AppState.settings.context_diary ?? 500)),
             api_key: AppState.settings.api_key,
             base_url: AppState.settings.base_url,
             model: AppState.settings.model,
+            api_format: AppState.settings.api_format || 'openai',
             character_name: ac.target?.name || 'AI'
           })
         });
@@ -219,13 +331,11 @@ async function sendGroupMessage(message) {
   const group = ac.target;
 
   // Determine responders (will be handled by backend @ detection)
-  const history = ac.messages.slice(-10);
+  const ctxN = AppState.settings.context_group ?? 500;
+  const history = ac.messages.slice(-ctxN);
 
-  // Inject visible diaries for all group members
+  // 可见日记单独传递（不计入上下文条数，由后端放到最前）
   const diaryMsgs = await injectDiaryContext(group.members || []);
-  if (diaryMsgs.length > 0) {
-    history.unshift(...diaryMsgs);
-  }
 
   // Create streaming bubbles for each potential responder
   const memberIds = group.members || [];
@@ -240,9 +350,12 @@ async function sendGroupMessage(message) {
         chat_id: ac.chat_id,
         message: message,
         chat_history: history,
+        images: (ac.messages[ac.messages.length - 1]?.images) || [],
+        diary_context: diaryMsgs,
         api_key: AppState.settings.api_key,
         base_url: AppState.settings.base_url,
-        model: AppState.settings.model
+        model: AppState.settings.model,
+        api_format: AppState.settings.api_format || 'openai'
       })
     });
 
@@ -255,7 +368,8 @@ async function sendGroupMessage(message) {
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
-    const responses = {};  // charId -> full text
+    const responses = {};   // reply_index -> { cid, name, text }
+    const replyOrder = [];  // 按出现顺序记录 reply_index
 
     while (true) {
       const { done, value } = await reader.read();
@@ -277,15 +391,20 @@ async function sendGroupMessage(message) {
               continue;
             }
             if (data.delta && data.character_id) {
-              if (!streamingRows[data.character_id]) {
+              // 用后端给的 reply_index 分气泡：同一角色一轮多次回复也各占一条
+              const rid = (data.reply_index != null) ? data.reply_index : data.character_id;
+              if (!streamingRows[rid]) {
                 const char = AppState.characters.find(c => c.id === data.character_id);
-                const result = createStreamingBubble(char?.name || data.character_name, data.character_id);
-                streamingRows[data.character_id] = { row: result.row, contentEl: result.contentEl };
+                const nm = char?.name || data.character_name || data.character_id;
+                const result = createStreamingBubble(nm, data.character_id);
+                streamingRows[rid] = { row: result.row, contentEl: result.contentEl };
                 result.contentEl.textContent = '';
+                responses[rid] = { cid: data.character_id, name: nm, text: '' };
+                replyOrder.push(rid);
               }
-              responses[data.character_id] = (responses[data.character_id] || '') + data.delta;
-              const sr = streamingRows[data.character_id];
-              if (sr && sr.contentEl) sr.contentEl.textContent = responses[data.character_id];
+              responses[rid].text += data.delta;
+              const sr = streamingRows[rid];
+              if (sr && sr.contentEl) sr.contentEl.textContent = responses[rid].text;
               scrollToBottom();
             }
           } catch (e) { /* skip */ }
@@ -301,14 +420,14 @@ async function sendGroupMessage(message) {
       if (sr && sr.row) sr.row.querySelector('.msg-time').textContent = time;
     });
 
-    // Sync all group responses to state
-    Object.entries(responses).forEach(([cid, text]) => {
-      const char = AppState.characters.find(c => c.id === cid);
+    // Sync all group responses to state（按 reply_index 逐条 push，不再按角色合并）
+    replyOrder.forEach(rid => {
+      const r = responses[rid];
       ac.messages.push({
         role: 'assistant',
-        content: text || '(空回复)',
-        character_name: char?.name || cid,
-        character_id: cid
+        content: r.text || '(空回复)',
+        character_name: r.name,
+        character_id: r.cid
       });
     });
 
@@ -327,9 +446,10 @@ async function sendGroupMessage(message) {
 // ── Story Chat (multi-character, single bubble) ──
 async function sendStoryMessage(message) {
   const ac = AppState.activeChat;
-  let chars = (ac.target && ac.target._storyChars) || [];
-  const bg = ac.target._storyBackground || '';
-  const style = ac.target._narrativeStyle || '自然流畅';
+  const meta = getStoryMeta(ac.chat_id);
+  let chars = meta.chars || [];
+  const bg = meta.background || '';
+  const style = meta.style || '自然流畅';
 
   if (chars.length === 0) {
     // Fallback: use all available characters instead of crashing
@@ -356,13 +476,11 @@ ${charDescriptions}
 
 在回复中自然地轮流展现角色的对话和动作，像写小说一样顺畅推进剧情。不需要固定格式，整体为叙事段落。`;
 
-  const contextMessages = ac.messages.slice(-20).map(m => ({
-    role: m.role, content: m.content
-  }));
+  const ctxN = AppState.settings.context_private ?? 500;
+  const contextMessages = buildApiMessages(ac.messages.slice(-ctxN), true);
 
-  // Inject visible diaries for story characters
+  // 可见日记单独传递（不计入上下文条数，由后端放到最前）
   const storyDiaryMsgs = await injectDiaryContext(chars.map(c => c.id));
-  contextMessages.unshift(...storyDiaryMsgs);
 
   // Combined avatar + name display
   const avatarsHtml = chars.map(c => getCharAvatar(c)).join('');
@@ -401,12 +519,14 @@ ${charDescriptions}
       body: JSON.stringify({
         character_id: chars[0].id, chat_id: ac.chat_id, mode: 'story',
         messages: contextMessages,
+        diary_context: storyDiaryMsgs,
         api_key: AppState.settings.api_key,
         base_url: AppState.settings.base_url, model: AppState.settings.model,
+        api_format: AppState.settings.api_format || 'openai',
         temperature: 0.9,
         story_background: bg, narrative_style: style,
-        title: ac.target._storyTitle || '', chat_background: ac.target._storyBg || '',
-        story_avatar: ac.target._storyAvatar || '',
+        title: meta.title || '', chat_background: meta.chatBg || '',
+        story_avatar: meta.avatar || '',
         story_chars: chars.map(c => ({ id: c.id, name: c.name })),
         _system_override: systemPrompt
       })
@@ -420,7 +540,7 @@ ${charDescriptions}
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
-    let buffer = '', fullResponse = '';
+    let buffer = '', fullResponse = '', streamError = '';
 
     while (true) {
       const { done, value } = await reader.read();
@@ -432,10 +552,22 @@ ${charDescriptions}
         if (line.startsWith('data: ') && !line.includes('[DONE]')) {
           try {
             const d = JSON.parse(line.slice(6));
+            if (d.error) { streamError = String(d.error); break; }
             if (d.delta) { fullResponse += d.delta; storyContent.textContent = fullResponse; scrollToBottom(); }
           } catch (e) {}
         }
       }
+      if (streamError) break;
+    }
+
+    // 上游出错：把原文显示在气泡里，不写进历史（不要显示成"(空回复)"）
+    if (streamError) {
+      try { reader.cancel().catch(() => {}); } catch (e) {}   // 释放连接（不 await，避免卡住）
+      storyContent.textContent = '生成失败：' + streamError;
+      storyContent.style.color = 'var(--error)';
+      row.querySelector('.msg-time').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      refreshChatList();
+      return;
     }
 
     const now = new Date();

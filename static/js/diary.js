@@ -2,6 +2,16 @@
 
 let _diaryList = [];  // current loaded diaries for sharing by index
 
+// 故事模式：返回故事角色列表（供后端每个角色各写一份日记）；非故事返回空
+function _diaryCharacters() {
+  const ac = AppState.activeChat;
+  const sc = ac && ac.target && ac.target._storyChars;
+  if (Array.isArray(sc) && sc.length) {
+    return sc.map(c => ({ id: c.id, name: c.name, system_prompt: c.system_prompt || '' }));
+  }
+  return [];
+}
+
 // ── Auto-generate check (backend counter) ────────
 async function checkDiaryAutoGenerate(chatId, messages) {
   const ac = AppState.activeChat;
@@ -10,16 +20,19 @@ async function checkDiaryAutoGenerate(chatId, messages) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        messages: messages || ac.messages,
+        messages: (messages || ac.messages).slice(-(AppState.settings.context_diary ?? 500)),
         api_key: AppState.settings.api_key,
         base_url: AppState.settings.base_url,
         model: AppState.settings.model,
-        character_name: ac.target?.name || 'AI'
+        api_format: AppState.settings.api_format || 'openai',
+        character_name: ac.target?.name || 'AI',
+        characters: _diaryCharacters()
       })
     });
     const data = await resp.json();
     if (data.generated) {
-      showToast('📔 自动生成了一篇新日记！点📔查看');
+      const n = (data.entries || []).length || 1;
+      showToast(n > 1 ? `📔 自动生成了 ${n} 篇日记！点📔查看` : '📔 自动生成了一篇新日记！点📔查看');
     }
   } catch {}
 }
@@ -36,16 +49,19 @@ async function generateDiary(chatId, messages, silent = false) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        messages: messages || ac.messages,
+        messages: (messages || ac.messages).slice(-(AppState.settings.context_diary ?? 500)),
         api_key: AppState.settings.api_key,
         base_url: AppState.settings.base_url,
         model: AppState.settings.model,
-        character_name: charName
+        api_format: AppState.settings.api_format || 'openai',
+        character_name: charName,
+        characters: _diaryCharacters()
       })
     });
     const data = await resp.json();
     if (data.status === 'ok') {
-      showToast(silent ? '📔 自动生成了一篇新日记！点📔查看' : '日记生成成功nya~ 📔');
+      const n = (data.entries || []).length || 1;
+      showToast(n > 1 ? `生成了 ${n} 篇日记nya~ 📔` : (silent ? '📔 自动生成了一篇新日记！点📔查看' : '日记生成成功nya~ 📔'));
     } else {
       showToast('日记生成失败: ' + (data.error || '未知错误'), 'error');
     }
@@ -54,10 +70,28 @@ async function generateDiary(chatId, messages, silent = false) {
   }
 }
 
+// ── 距离下一篇日记还差几次对话（每次打开日记本都刷新）──
+async function refreshDiaryProgress(chatId) {
+  const el = document.getElementById('diary-progress');
+  if (!el) return;
+  el.textContent = '';
+  try {
+    const p = await apiGet('/api/diaries/progress/' + chatId);
+    if (!p || p.status !== 'ok') return;
+    if (p.remaining > 0) {
+      el.innerHTML = `还差 <b>${p.remaining}</b> 次对话生成新日记，快去聊天吧`;
+    } else {
+      el.textContent = '下一句对话就会生成新日记，快去聊天吧';
+    }
+  } catch (e) { /* 静默失败，不打扰 */ }
+}
+
 // ── Open Diary Viewer ───────────────────────────
 async function openDiary() {
   const ac = AppState.activeChat;
   if (!ac.chat_id) return;
+
+  refreshDiaryProgress(ac.chat_id);   // 每次打开都重新取一次计数
 
   const list = document.getElementById('diary-list');
   const empty = document.getElementById('diary-empty');
@@ -86,6 +120,7 @@ async function openDiary() {
             <div style="position:relative;z-index:1;">
               <div class="diary-date">
                 📅 ${d.date}
+                ${d.character_name ? `<span class="diary-visible-badge">✍️ ${escapeHtml(d.character_name)}</span>` : ''}
                 ${visibleNames.length > 0
                   ? `<span class="diary-visible-badge">👁️ ${visibleNames.join(', ')}</span>`
                   : '<span class="diary-visible-badge" style="background:#eee;color:#999;">🔒 仅自己</span>'}

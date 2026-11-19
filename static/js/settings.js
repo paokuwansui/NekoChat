@@ -2,6 +2,97 @@
    NekoChat — settings.js: 设置面板
    ═══════════════════════════════════════════════ */
 
+// ── API 格式提示 ────────────────────────────────
+const API_FORMAT_HINTS = {
+  openai: {
+    base: 'https://你的接口地址/v1',
+    hint: '填到 /v1 为止'
+  },
+  anthropic: {
+    base: 'https://api.anthropic.com',
+    hint: '填官方地址即可，带不带 /v1 都认'
+  },
+  gemini: {
+    base: 'https://generativelanguage.googleapis.com',
+    hint: '填官方地址即可，模型名如 gemini-2.5-pro'
+  }
+};
+
+function updateApiFormatHint() {
+  const sel = document.getElementById('set-api-format');
+  const cfg = API_FORMAT_HINTS[sel.value] || API_FORMAT_HINTS.openai;
+  document.getElementById('base-url-hint').textContent = cfg.hint;
+  document.getElementById('set-base-url').placeholder = cfg.base;
+  // 换接口格式后，之前拉到的模型列表作废
+  const ms = document.getElementById('set-model-select');
+  if (ms) {
+    ms.classList.add('hidden');
+    ms.innerHTML = '';
+  }
+  const mh = document.getElementById('model-hint');
+  if (mh) { mh.textContent = ''; mh.style.color = ''; }
+}
+
+// ── 从接口拉取可用模型 ──────────────────────────
+async function fetchModelList() {
+  const btn = document.getElementById('btn-fetch-models');
+  const sel = document.getElementById('set-model-select');
+  const hint = document.getElementById('model-hint');
+  const apiKey = document.getElementById('set-api-key').value;
+  if (!apiKey) {
+    hint.textContent = '先填 API Key 再拉模型列表';
+    hint.style.color = 'var(--error)';
+    return;
+  }
+  btn.disabled = true;
+  hint.style.color = 'var(--text-secondary)';
+  hint.textContent = '正在从接口获取模型列表...';
+  try {
+    const resp = await fetch('/api/models', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        api_format: document.getElementById('set-api-format').value,
+        api_key: apiKey,
+        base_url: document.getElementById('set-base-url').value
+      })
+    });
+    const data = await resp.json();
+    if (data.status !== 'ok') {
+      sel.classList.add('hidden');
+      sel.innerHTML = '';
+      hint.textContent = '获取失败：' + (data.message || '未知错误');
+      hint.style.color = 'var(--error)';
+      return;
+    }
+    const current = document.getElementById('set-model').value.trim();
+    sel.innerHTML = '<option value="">— 选择模型（共 ' + data.models.length + ' 个）—</option>'
+      + data.models.map(m => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`).join('');
+    sel.classList.remove('hidden');
+    sel.value = data.models.includes(current) ? current : '';
+    hint.textContent = `已获取 ${data.models.length} 个模型，选一个会自动填到上面`;
+    hint.style.color = 'var(--success)';
+  } catch (e) {
+    hint.textContent = '获取失败：' + e.message;
+    hint.style.color = 'var(--error)';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  document.getElementById('set-api-format')?.addEventListener('change', updateApiFormatHint);
+  document.getElementById('btn-fetch-models')?.addEventListener('click', fetchModelList);
+  document.getElementById('set-model-select')?.addEventListener('change', (e) => {
+    if (!e.target.value) return;
+    document.getElementById('set-model').value = e.target.value;
+    AppState.settings.model = e.target.value;
+    const hint = document.getElementById('model-hint');
+    hint.textContent = '已选择：' + e.target.value + '（记得点保存）';
+    hint.style.color = 'var(--success)';
+  });
+});
+
 // ── Open / Close ────────────────────────────────
 function openSettings() {
   document.getElementById('settings-panel').classList.add('open');
@@ -18,6 +109,8 @@ function closeSettings() {
 
 function loadSettingsForm() {
   const s = AppState.settings;
+  document.getElementById('set-api-format').value = s.api_format || 'openai';
+  updateApiFormatHint();
   document.getElementById('set-api-key').value = s.api_key || '';
   document.getElementById('set-base-url').value = s.base_url;
   document.getElementById('set-model').value = s.model;
@@ -35,6 +128,14 @@ function loadSettingsForm() {
   // Diary settings
   document.getElementById('set-diary-base').value = s.diary_base ?? 40;
   document.getElementById('set-diary-random').value = s.diary_random ?? 20;
+
+  // Context settings
+  document.getElementById('set-ctx-private').value = s.context_private ?? 500;
+  document.getElementById('ctx-private-val').textContent = s.context_private ?? 500;
+  document.getElementById('set-ctx-group').value = s.context_group ?? 500;
+  document.getElementById('ctx-group-val').textContent = s.context_group ?? 500;
+  document.getElementById('set-ctx-diary').value = s.context_diary ?? 500;
+  document.getElementById('ctx-diary-val').textContent = s.context_diary ?? 500;
 
   // User profile
   document.getElementById('set-my-name').value = AppState.user.name || '我';
@@ -85,6 +186,20 @@ document.addEventListener('DOMContentLoaded', () => {
     applySettings();
   });
 
+  // Context sliders (live label + state)
+  [
+    ['set-ctx-private', 'context_private', 'ctx-private-val'],
+    ['set-ctx-group', 'context_group', 'ctx-group-val'],
+    ['set-ctx-diary', 'context_diary', 'ctx-diary-val']
+  ].forEach(([inputId, key, valId]) => {
+    const el = document.getElementById(inputId);
+    if (el) el.addEventListener('input', () => {
+      const n = parseInt(el.value);
+      AppState.settings[key] = n;
+      document.getElementById(valId).textContent = n;
+    });
+  });
+
   // Password toggle
   document.querySelectorAll('.toggle-vis').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -100,24 +215,31 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // Test connection
-  document.getElementById('btn-test-connection')?.addEventListener('click', async () => {
+  document.getElementById('btn-test-connection')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
     const result = document.getElementById('test-result');
-    result.textContent = '测试中...';
+    btn.disabled = true;
+    result.textContent = '测试中，正在等 AI 真的回一句话...';
+    result.style.color = 'var(--text-secondary)';
     try {
       const resp = await fetch('/api/test_connection', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          api_format: document.getElementById('set-api-format').value,
           api_key: document.getElementById('set-api-key').value,
-          base_url: document.getElementById('set-base-url').value
+          base_url: document.getElementById('set-base-url').value,
+          model: document.getElementById('set-model').value
         })
       });
       const data = await resp.json();
       result.textContent = data.status === 'ok' ? '✅ ' + data.message : '❌ ' + data.message;
       result.style.color = data.status === 'ok' ? 'var(--success)' : 'var(--error)';
-    } catch (e) {
-      result.textContent = '❌ 连接失败';
+    } catch (err) {
+      result.textContent = '❌ 请求失败: ' + err.message;
       result.style.color = 'var(--error)';
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -229,6 +351,7 @@ function updateBgPreview() {
 // ── Save ────────────────────────────────────────
 async function saveSettings() {
   const data = {
+    api_format: document.getElementById('set-api-format').value,
     api_key: document.getElementById('set-api-key').value,
     base_url: document.getElementById('set-base-url').value,
     model: document.getElementById('set-model').value,
@@ -240,7 +363,10 @@ async function saveSettings() {
     bg_opacity: parseInt(document.getElementById('set-bg-opacity').value) / 100,
     bubble_opacity: parseInt(document.getElementById('set-bubble-opacity').value) / 100,
     diary_base: parseInt(document.getElementById('set-diary-base').value) || 40,
-    diary_random: parseInt(document.getElementById('set-diary-random').value) || 20
+    diary_random: parseInt(document.getElementById('set-diary-random').value) || 20,
+    context_private: parseInt(document.getElementById('set-ctx-private').value),
+    context_group: parseInt(document.getElementById('set-ctx-group').value),
+    context_diary: parseInt(document.getElementById('set-ctx-diary').value)
   };
 
   Object.assign(AppState.settings, data);
@@ -434,6 +560,20 @@ function openStoryEdit(chatId) {
       };
     }
 
+    // 正在打开的这个故事：同步内存快照，标题/背景/头像/成员立即生效
+    const ac = AppState.activeChat;
+    if (ac && ac.chat_id === chatId && ac.target) {
+      Object.assign(ac.target, {
+        name: title,
+        _storyTitle: title,
+        _storyBackground: background,
+        _narrativeStyle: style,
+        _storyBg: bg,
+        _storyAvatar: avatar,
+        _storyChars: storyChars
+      });
+    }
+
     closeModal('modal-story-create');
     renderSettingsStoryList();
     renderChatList();
@@ -442,11 +582,17 @@ function openStoryEdit(chatId) {
 
     // Persist to server in background
     try {
-      await apiPut(`/api/chats/${chatId}`, {
+      const res = await apiPut(`/api/chats/${chatId}`, {
         title, story_background: background, narrative_style: style,
         chat_background: bg, story_avatar: avatar,
         story_chars: storyChars.map(c => ({ id: c.id, name: c.name }))
       });
+      // PUT 期间可能被 refreshChatList 的整表刷新覆盖成旧数据，成功后用服务端返回值再落一次
+      const idx2 = AppState.chats.findIndex(c => c.chat_id === chatId);
+      if (idx2 >= 0 && res && res.chat) {
+        AppState.chats[idx2] = { ...AppState.chats[idx2], ...res.chat };
+        renderChatList();
+      }
     } catch (e) {
       AppState.chats = await apiGet('/api/chats');
       renderSettingsStoryList();

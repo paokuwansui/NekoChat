@@ -476,6 +476,15 @@ a { color: var(--accent); text-decoration: none; }
   width: 40px; height: 32px; border-radius: 6px; border: 1px solid var(--border);
   padding: 2px; cursor: pointer;
 }
+.form-hint { margin-top: 4px; font-size: 12px; line-height: 1.4; color: var(--text-secondary); opacity: .85; }
+.diary-progress {
+  font-size: 12px; line-height: 1.4; text-align: center;
+  color: var(--text-secondary); margin: 0 0 10px;
+}
+.diary-progress b { color: var(--accent); font-weight: 600; }
+.model-input-row { display: flex; gap: 4px; }
+.model-input-row input { flex: 1; }
+#set-model-select { margin-top: 6px; }
 .input-with-toggle { display: flex; gap: 4px; }
 .input-with-toggle input { flex: 1; }
 .toggle-vis {
@@ -508,7 +517,10 @@ a { color: var(--accent); text-decoration: none; }
 .btn-danger:hover { background: var(--error); color: #fff; }
 
 .settings-actions { text-align: center; padding-top: 16px; }
-.test-result { font-size: var(--font-size-sm); margin-left: 8px; }
+.test-result {
+  display: block; margin: 8px 0 0; font-size: var(--font-size-sm);
+  line-height: 1.5; white-space: pre-wrap; word-break: break-word;
+}
 
 .char-item-setting, .group-item-setting {
   display: flex; align-items: center; justify-content: space-between;
@@ -767,6 +779,25 @@ a { color: var(--accent); text-decoration: none; }
 .diary-visible-badge {
   font-size: 10px; padding: 1px 6px; border-radius: 8px;
   background: var(--accent-light); color: var(--accent); margin-left: 6px;
+}
+
+/* ── Pending Images (发送前已选图片) ────────── */
+.pending-images {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 10px; margin-bottom: 8px;
+  background: var(--accent-light); border-radius: 12px;
+  font-size: var(--font-size-sm); color: var(--accent);
+}
+#pending-images-text { font-weight: bold; white-space: nowrap; }
+#pending-images-thumbs { display: flex; gap: 6px; flex: 1; flex-wrap: wrap; }
+.pending-thumb {
+  width: 40px; height: 40px; object-fit: cover; border-radius: 8px;
+  border: 1px solid var(--border); cursor: pointer; transition: transform 0.15s;
+}
+.pending-thumb:hover { transform: scale(1.08); }
+.bubble-img {
+  max-width: 200px; max-height: 200px; border-radius: 10px;
+  display: block; margin-top: 6px;
 }
 
 /* ── Hidden Utility ────────────────────────── */

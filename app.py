@@ -34,14 +34,85 @@ def read_json(path, default=None):
         if default is not None:
             write_json(path, default)
         return default
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        # 文件被写坏/读一半时不让整个接口 500，退回默认值
+        return default
 
 
 def write_json(path, data):
-    """写入JSON文件"""
-    with open(path, "w", encoding="utf-8") as f:
+    """写入JSON文件（原子写：先写临时文件再替换，避免并发读到半截空文件）"""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+# ─── 上下文条数配置 ──────────────────────────────────────────────
+# kind: private(私聊/故事) / group(群聊) / diary(日记，自动+手动共用)
+CONTEXT_DEFAULTS = {"private": 500, "group": 500, "diary": 500}
+CONTEXT_MIN = 20
+CONTEXT_MAX = 2000
+
+# ─── AI 接口格式 ────────────────────────────────────────────────
+# openai: OpenAI 兼容格式（ChatGPT / DeepSeek / 中转站）
+# anthropic: Claude 原生格式
+# gemini: Google Gemini 原生格式
+AI_FORMATS = ("openai", "anthropic", "gemini")
+AI_MAX_TOKENS = 4096
+
+
+def get_context_limit(kind):
+    """读取"携带多少条上下文"配置，带默认值与 [20, 2000] 保护"""
+    default = CONTEXT_DEFAULTS.get(kind, 500)
+    settings = read_json(DATA_DIR / "settings.json", {})
+    try:
+        n = int(settings.get(f"context_{kind}", default))
+    except (TypeError, ValueError):
+        n = default
+    return max(CONTEXT_MIN, min(CONTEXT_MAX, n))
+
+
+def content_to_text(content, mark_images=True):
+    """多模态 content(可能是 list of parts) -> 纯文本。mark_images=True 时图片位置记为 [图片]"""
+    if isinstance(content, list):
+        parts = []
+        for p in content:
+            if isinstance(p, dict):
+                if p.get("type") == "text":
+                    parts.append(p.get("text", ""))
+                elif p.get("type") == "image_url" and mark_images:
+                    parts.append("[图片]")
+            elif isinstance(p, str):
+                parts.append(p)
+        return " ".join(x for x in parts if x).strip()
+    return (content or "").strip() if isinstance(content, str) else ""
+
+
+IMG_TAG_RE = re.compile(r"\[\[IMG\]\](.*?)\[\[/IMG\]\]", re.S)
+
+
+def extract_images(content):
+    """从多模态 content 中取出图片 data URL 列表"""
+    if isinstance(content, list):
+        urls = []
+        for p in content:
+            if isinstance(p, dict) and p.get("type") == "image_url":
+                u = (p.get("image_url") or {}).get("url")
+                if u:
+                    urls.append(u)
+        return urls
+    return []
+
+
+def build_storage_text(text, images):
+    """文本 + 图片(data URL) -> 可存入 history txt 的单行串(图片用 [[IMG]]..[[/IMG]] 标记)"""
+    return (text or "") + "".join(f"\n[[IMG]]{u}[[/IMG]]" for u in (images or []))
 
 
 def get_character(char_id):
@@ -113,8 +184,13 @@ def read_history(chat_id):
             if match:
                 timestamp, speaker, content = match.groups()
                 content = content.replace("\\n", "\n")  # 还原转义的换行
+                imgs = IMG_TAG_RE.findall(content)
+                if imgs:
+                    content = IMG_TAG_RE.sub("", content).strip()
                 role = "user" if speaker in (user_name, "我") else "assistant"
                 msg = {"role": role, "content": content, "timestamp": timestamp}
+                if imgs:
+                    msg["images"] = imgs
                 if role == "assistant" and speaker != "AI":
                     msg["character_name"] = speaker
                     cid = name_to_id.get(speaker)
@@ -205,38 +281,234 @@ def build_story_prompt(character, story_background, narrative_style):
 - 用户输入的是"故事中发生的事"，请据此推进剧情"""
 
 
-def stream_ai_response(messages, api_key, base_url, model, system_prompt, temperature=0.9):
-    """调用AI API并流式返回"""
-    url = f"{base_url.rstrip('/')}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json"
-    }
-    payload = {
-        "model": model,
-        "messages": [{"role": "system", "content": system_prompt}] + messages,
-        "temperature": temperature,
-        "stream": True
-    }
+def _normalize_base(base_url, default="https://api.deepseek.com/v1"):
+    """统一去掉结尾斜杠，空值给默认"""
+    return (base_url or default).strip().rstrip("/")
+
+
+def _split_data_url(url):
+    """data:image/png;base64,xxx → (mime, base64)；不是 data URL 返回 (None, None)"""
+    if isinstance(url, str) and url.startswith("data:") and ";base64," in url:
+        head, b64 = url[5:].split(";base64,", 1)
+        return (head or "image/png"), b64
+    return None, None
+
+
+def _content_parts(content):
+    """把 OpenAI 风格 content（字符串 / 多模态列表）拆成 [(kind, value)]
+    kind: text / image_b64(mime,b64) / image_url(http 链接)"""
+    if isinstance(content, str):
+        return [("text", content)] if content else []
+    out = []
+    if isinstance(content, list):
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            t = item.get("type")
+            if t == "text":
+                txt = item.get("text") or ""
+                if txt:
+                    out.append(("text", txt))
+            elif t in ("image_url", "input_image"):
+                uv = item.get("image_url") or item.get("url") or ""
+                if isinstance(uv, dict):
+                    uv = uv.get("url") or ""
+                mime, b64 = _split_data_url(uv)
+                if b64:
+                    out.append(("image_b64", (mime, b64)))
+                elif uv:
+                    out.append(("image_url", uv))
+    return out
+
+
+def _to_anthropic_messages(messages):
+    """OpenAI 消息 → Anthropic messages（合并同角色、丢掉 system）"""
+    out = []
+    for m in messages or []:
+        role = m.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        parts = []
+        for kind, v in _content_parts(m.get("content")):
+            if kind == "text":
+                parts.append({"type": "text", "text": v})
+            elif kind == "image_b64":
+                parts.append({"type": "image",
+                              "source": {"type": "base64", "media_type": v[0], "data": v[1]}})
+            elif kind == "image_url":
+                parts.append({"type": "image", "source": {"type": "url", "url": v}})
+        if not parts:
+            continue
+        if out and out[-1]["role"] == role:
+            out[-1]["content"].extend(parts)
+        else:
+            out.append({"role": role, "content": parts})
+    # Anthropic 要求首条必须是 user
+    while out and out[0]["role"] != "user":
+        out.pop(0)
+    return out
+
+
+def _to_gemini_contents(messages):
+    """OpenAI 消息 → Gemini contents（assistant→model，合并同角色）"""
+    out = []
+    for m in messages or []:
+        role = m.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        parts = []
+        for kind, v in _content_parts(m.get("content")):
+            if kind == "text":
+                parts.append({"text": v})
+            elif kind == "image_b64":
+                parts.append({"inline_data": {"mime_type": v[0], "data": v[1]}})
+            elif kind == "image_url":
+                # Gemini 不接受远程图片 URL，降级成文本占位
+                parts.append({"text": f"[图片: {v}]"})
+        if not parts:
+            continue
+        r = "model" if role == "assistant" else "user"
+        if out and out[-1]["role"] == r:
+            out[-1]["parts"].extend(parts)
+        else:
+            out.append({"role": r, "parts": parts})
+    while out and out[0]["role"] != "user":
+        out.pop(0)
+    return out
+
+
+def _build_ai_request(api_format, api_key, base_url, model, system_prompt,
+                      messages, temperature, stream):
+    """按接口格式构造请求，返回 (fmt, url, headers, payload)"""
+    fmt = (api_format or "openai").strip().lower()
+    if fmt not in AI_FORMATS:
+        fmt = "openai"
+    base = _normalize_base(base_url)
+
+    if fmt == "anthropic":
+        # base 可以填 .../v1 也可以只填域名，两种都兼容
+        url = base + "/messages" if base.endswith("/v1") else base + "/v1/messages"
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "max_tokens": AI_MAX_TOKENS,
+            "temperature": temperature,
+            "messages": _to_anthropic_messages(messages),
+            "stream": stream,
+        }
+        if system_prompt:
+            payload["system"] = system_prompt
+        return fmt, url, headers, payload
+
+    if fmt == "gemini":
+        b = base[:-7] if base.endswith("/v1beta") else base
+        method = "streamGenerateContent" if stream else "generateContent"
+        url = f"{b}/v1beta/models/{model}:{method}"
+        if stream:
+            url += "?alt=sse"
+        headers = {"x-goog-api-key": api_key, "content-type": "application/json"}
+        payload = {
+            "contents": _to_gemini_contents(messages),
+            "generationConfig": {"temperature": temperature,
+                                 "maxOutputTokens": AI_MAX_TOKENS},
+        }
+        if system_prompt:
+            payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+        return fmt, url, headers, payload
+
+    # 默认：OpenAI 兼容格式（ChatGPT / DeepSeek / 各类中转站）
+    url = base + "/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    msgs = ([{"role": "system", "content": system_prompt}] if system_prompt else []) \
+        + list(messages or [])
+    payload = {"model": model, "messages": msgs,
+               "temperature": temperature, "stream": stream}
+    return "openai", url, headers, payload
+
+
+def _stream_delta(fmt, obj):
+    """从单个 SSE 事件里取出正文增量"""
+    if fmt == "anthropic":
+        if obj.get("type") == "content_block_delta":
+            d = obj.get("delta") or {}
+            if d.get("type") == "text_delta":
+                return d.get("text") or ""
+        return ""
+    if fmt == "gemini":
+        cand = (obj.get("candidates") or [{}])[0] or {}
+        parts = ((cand.get("content") or {}).get("parts") or [])
+        return "".join(p.get("text") or "" for p in parts if isinstance(p, dict))
+    ch = (obj.get("choices") or [{}])[0] or {}
+    delta = ch.get("delta") or {}
+    if isinstance(delta.get("content"), str):
+        return delta["content"]
+    return ""
+
+
+def _nonstream_text(fmt, obj):
+    """从完整响应里取出正文"""
+    if fmt == "anthropic":
+        return "".join(b.get("text", "") for b in (obj.get("content") or [])
+                       if isinstance(b, dict) and b.get("type") == "text")
+    if fmt == "gemini":
+        cand = (obj.get("candidates") or [{}])[0] or {}
+        parts = ((cand.get("content") or {}).get("parts") or [])
+        return "".join(p.get("text") or "" for p in parts if isinstance(p, dict))
+    ch = (obj.get("choices") or [{}])[0] or {}
+    return (ch.get("message") or {}).get("content") or ""
+
+
+def _upstream_error(resp):
+    """把上游错误响应压成一句能看的话（模型不存在之类要能透出来）"""
+    try:
+        body = resp.json()
+    except ValueError:
+        return f"HTTP {resp.status_code}: {(resp.text or '')[:200]}"
+    err = body.get("error") if isinstance(body, dict) else None
+    if isinstance(err, dict):
+        return err.get("message") or json.dumps(err, ensure_ascii=False)[:200]
+    if isinstance(err, str):
+        return err
+    return f"HTTP {resp.status_code}: {(resp.text or '')[:200]}"
+
+
+def stream_ai_response(messages, api_key, base_url, model, system_prompt,
+                       temperature=0.9, api_format="openai"):
+    """调用AI API并流式返回，内部统一成 data: {"delta": ...} 的 SSE"""
+    fmt, url, headers, payload = _build_ai_request(
+        api_format, api_key, base_url, model, system_prompt, messages, temperature, True)
 
     resp = requests.post(url, headers=headers, json=payload, stream=True, timeout=(10, 120))
-    resp.raise_for_status()
+    if resp.status_code >= 400:
+        msg = _upstream_error(resp)
+        resp.close()
+        raise RuntimeError(msg)
 
     def generate():
         try:
-            for line in resp.iter_lines(decode_unicode=True):
-                if line and line.startswith("data: "):
-                    data_str = line[6:]
-                    if data_str.strip() == "[DONE]":
-                        yield "data: [DONE]\n\n"
-                        break
-                    try:
-                        data = json.loads(data_str)
-                        delta = data.get("choices", [{}])[0].get("delta", {}).get("content", "")
-                        if delta:
-                            yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
-                    except json.JSONDecodeError:
-                        pass
+            # 不能用 decode_unicode=True：上游 SSE 常只给 text/event-stream 不带 charset，
+            # requests 会按 ISO-8859-1 解码，中文全部变乱码。统一按 UTF-8 自己解。
+            for raw in resp.iter_lines(decode_unicode=False):
+                if not raw:
+                    continue
+                line = raw.decode("utf-8", "replace")
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    yield "data: [DONE]\n\n"
+                    break
+                try:
+                    obj = json.loads(data_str)
+                except json.JSONDecodeError:
+                    continue
+                delta = _stream_delta(fmt, obj)
+                if delta:
+                    yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
         except GeneratorExit:
             resp.close()
 
@@ -266,10 +538,16 @@ def settings():
     if request.method == "GET":
         s = read_json(DATA_DIR / "settings.json", {
             "api_key": "", "base_url": "https://api.deepseek.com/v1",
-            "model": "deepseek-chat", "chat_background": "",
+            "model": "deepseek-chat", "api_format": "openai", "chat_background": "",
             "ai_bubble_color": "#EDE4FF", "user_bubble_color": "#FFB6C1",
-            "font_size": 15, "messages_per_page": 20
+            "font_size": 15, "messages_per_page": 20,
+            "context_private": 500, "context_group": 500, "context_diary": 500
         })
+        # 补齐可能缺失的上下文配置（老配置文件）
+        for kind, default in CONTEXT_DEFAULTS.items():
+            s.setdefault(f"context_{kind}", default)
+        # 老配置文件没有接口格式，回填默认值
+        s.setdefault("api_format", "openai")
         # 脱敏 API key
         if s.get("api_key") and len(s["api_key"]) > 8:
             s["api_key_masked"] = s["api_key"][:4] + "****" + s["api_key"][-4:]
@@ -571,6 +849,7 @@ def chat_private():
     api_key = data.get("api_key", "")
     base_url = data.get("base_url", "https://api.deepseek.com/v1")
     model = data.get("model", "deepseek-chat")
+    api_format = data.get("api_format", "openai")
 
     character = get_character(character_id)
     if not character:
@@ -589,15 +868,27 @@ def chat_private():
 
     temperature = data.get("temperature", character.get("temperature", 0.9))
 
-    # 保存用户消息到历史
+    # 按配置裁剪上下文条数（私聊/故事共用 context_private）
+    ctx_limit = get_context_limit("private")
+    if messages:
+        messages = messages[-ctx_limit:]
+    # 可见日记单独传递，不计入上下文条数，始终放在最前
+    diary_ctx = data.get("diary_context") or []
+    ai_messages = diary_ctx + messages
+
+    # 保存用户消息到历史（图片以 data URL 内联进 txt，可还原）
     if messages and messages[-1]["role"] == "user":
-        last_msg = messages[-1]["content"]
-        append_to_history(chat_id, last_msg, get_user_name())
+        last_content = messages[-1]["content"]
+        last_msg = build_storage_text(content_to_text(last_content, mark_images=False),
+                                     extract_images(last_content))
+        if last_msg:
+            append_to_history(chat_id, last_msg, get_user_name())
 
     def generate():
         full_response = ""
         try:
-            gen = stream_ai_response(messages, api_key, base_url, model, system_prompt, temperature)
+            gen = stream_ai_response(ai_messages, api_key, base_url, model, system_prompt,
+                                     temperature, api_format)
             for chunk in gen:
                 if chunk.startswith("data: ") and "[DONE]" not in chunk:
                     try:
@@ -621,14 +912,23 @@ def chat_private():
                 "message_count": len(read_history(chat_id))
             }
             if mode == "story":
-                chat_entry["title"] = data.get("title", chat_id)
-                chat_entry["story_background"] = data.get("story_background", "")
-                chat_entry["narrative_style"] = data.get("narrative_style", "")
-                chat_entry["chat_background"] = data.get("chat_background", "")
-                chat_entry["story_avatar"] = data.get("story_avatar", "")
-                chat_entry["story_chars"] = data.get("story_chars", [])
+                # 请求里的故事设定只做"首次填充"：索引里已有值就以索引为准。
+                # 否则旧客户端（或另一个标签页的旧快照）发一条消息就会把用户在设置里
+                # 改好的背景/风格/标题往回覆盖掉。
+                prev = get_chat_index(chat_id) or {}
+                incoming = {
+                    "title": data.get("title", chat_id),
+                    "story_background": data.get("story_background", ""),
+                    "narrative_style": data.get("narrative_style", ""),
+                    "chat_background": data.get("chat_background", ""),
+                    "story_avatar": data.get("story_avatar", ""),
+                    "story_chars": data.get("story_chars", []),
+                }
+                for key, val in incoming.items():
+                    kept = prev.get(key)
+                    chat_entry[key] = kept if kept not in (None, "", []) else val
             upsert_chat_index(chat_entry)
-        except requests.exceptions.RequestException as e:
+        except (requests.exceptions.RequestException, RuntimeError) as e:
             yield f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
         except GeneratorExit:
             pass
@@ -646,15 +946,15 @@ def chat_private():
 
 # ─── group chat ─────────────────────────────────────────────────
 
-def _call_ai_nonstream(api_key, base_url, model, messages, temperature=0.9):
+def _call_ai_nonstream(api_key, base_url, model, messages, temperature=0.9,
+                       api_format="openai", system_prompt=""):
     """调用AI API，非流式，返回完整文本"""
-    url = f"{base_url.rstrip('/')}/chat/completions"
-    resp = requests.post(url,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json={"model": model, "messages": messages, "temperature": temperature},
-        timeout=(10, 120))
-    resp.raise_for_status()
-    return resp.json()["choices"][0]["message"]["content"]
+    fmt, url, headers, payload = _build_ai_request(
+        api_format, api_key, base_url, model, system_prompt, messages, temperature, False)
+    resp = requests.post(url, headers=headers, json=payload, timeout=(10, 120))
+    if resp.status_code >= 400:
+        raise RuntimeError(_upstream_error(resp))
+    return _nonstream_text(fmt, resp.json())
 
 
 def _extract_json(text):
@@ -691,14 +991,16 @@ def chat_group():
     api_key = data.get("api_key", "")
     base_url = data.get("base_url", "https://api.deepseek.com/v1")
     model = data.get("model", "deepseek-chat")
+    api_format = data.get("api_format", "openai")
     history = data.get("chat_history", [])
+    images = data.get("images", []) or []
 
     group = get_group(group_id)
     if not group:
         return jsonify({"error": "群组不存在"}), 404
 
-    # 保存用户消息
-    append_to_history(chat_id, message, get_user_name())
+    # 保存用户消息（图片以 data URL 内联进 txt，可还原）
+    append_to_history(chat_id, build_storage_text(message, images), get_user_name())
 
     # 检测 @ → 确定回复者
     mentioned = extract_mentions(message, group)
@@ -707,16 +1009,19 @@ def chat_group():
     if not responders:
         return jsonify({"error": "没有可回复的角色"}), 400
 
-    # 构建成员描述 + 历史文本
+    # 构建成员描述 + 历史文本（按配置裁剪上下文条数）
     all_chars_desc = "\n".join(
         f"- {c['name']} (id: {c['id']})：{c['system_prompt']}" for c in responders
     )
     names = "、".join(c["name"] for c in responders)
 
+    ctx_limit = get_context_limit("group")
+    # 可见日记单独传递，不计入上下文条数，始终放在最前
+    diary_ctx = data.get("diary_context") or []
     history_text = ""
-    for h in history[-10:]:
+    for h in (diary_ctx + history[-ctx_limit:]):
         speaker = h.get("character_name", "我" if h.get("role") == "user" else "AI")
-        history_text += f"{speaker}：{h['content']}\n"
+        history_text += f"{speaker}：{content_to_text(h.get('content', ''))}\n"
     history_text += f"我：{message}\n"
 
     # 构建一次性 prompt
@@ -744,10 +1049,18 @@ def chat_group():
 
     def generate():
         all_replies = []
+        reply_seq = 0  # 每条回复(含@二次回复)的唯一递增序号, 供前端分气泡/分条
         try:
-            # 第1步：调用AI（非流式，一次性拿JSON）
+            # 第1步：调用AI（非流式，一次性拿JSON）；带图片时用多模态 content
+            if images:
+                msg_content = [{"type": "text", "text": prompt}]
+                for u in images:
+                    msg_content.append({"type": "image_url", "image_url": {"url": u}})
+            else:
+                msg_content = prompt
             full = _call_ai_nonstream(api_key, base_url, model,
-                [{"role": "user", "content": prompt}], 0.9)
+                [{"role": "user", "content": msg_content}], 0.9,
+                api_format=api_format)
             parsed = _extract_json(full)
             raw_replies = parsed.get("replies", [])
         except Exception as e:
@@ -774,8 +1087,9 @@ def chat_group():
             # 随机延时 1~2.5s
             time.sleep(random.uniform(1.0, 2.5))
 
-            yield f"data: {json.dumps({'character_id': char['id'], 'character_name': char['name'], 'delta': content}, ensure_ascii=False)}\n\n"
-            yield f"data: {json.dumps({'character_id': char['id'], 'done': True}, ensure_ascii=False)}\n\n"
+            reply_seq += 1
+            yield f"data: {json.dumps({'reply_index': reply_seq, 'character_id': char['id'], 'character_name': char['name'], 'delta': content}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'reply_index': reply_seq, 'character_id': char['id'], 'done': True}, ensure_ascii=False)}\n\n"
 
             append_to_history(chat_id, content, char["name"])
             all_replies.append({"id": char["id"], "name": char["name"], "content": content})
@@ -798,13 +1112,15 @@ def chat_group():
                     )
                     try:
                         at_full = _call_ai_nonstream(api_key, base_url, model,
-                            [{"role": "user", "content": at_prompt}], 0.9)
+                            [{"role": "user", "content": at_prompt}], 0.9,
+                            api_format=api_format)
                         at_json = _extract_json(at_full)
                         at_content = (at_json.get("content") or "").strip()
                         if at_content:
                             time.sleep(random.uniform(1.0, 2.5))
-                            yield f"data: {json.dumps({'character_id': cid, 'character_name': name, 'delta': at_content}, ensure_ascii=False)}\n\n"
-                            yield f"data: {json.dumps({'character_id': cid, 'done': True}, ensure_ascii=False)}\n\n"
+                            reply_seq += 1
+                            yield f"data: {json.dumps({'reply_index': reply_seq, 'character_id': cid, 'character_name': name, 'delta': at_content}, ensure_ascii=False)}\n\n"
+                            yield f"data: {json.dumps({'reply_index': reply_seq, 'character_id': cid, 'done': True}, ensure_ascii=False)}\n\n"
                             append_to_history(chat_id, at_content, name)
                     except Exception:
                         pass
@@ -1084,69 +1400,99 @@ def diaries_visible(char_id):
     return jsonify(results)
 
 
+def _build_diary_system_prompt(char_name, char_prompt=""):
+    head = f"你是{char_name}，{char_prompt}\n" if char_prompt else f"你是{char_name}。"
+    return (
+        head +
+        f"请以{char_name}的第一人称视角，根据今天的聊天记录写一篇日记（150-300字）。\n"
+        f"日记风格要完全符合{char_name}的性格和说话方式，像{char_name}本人写的日记一样。\n"
+        f"内容包括：今天和主人/朋友聊了什么、有什么有趣的事、{char_name}自己的想法和感受。\n"
+        f"用中文写，保持{char_name}一贯的语气和风格。"
+    )
+
+
+def _generate_diary_entries(chat_id, messages, api_key, base_url, model,
+                            char_name="AI", characters=None, api_format="openai"):
+    """生成日记。characters 非空时每个角色各写一份（故事模式），否则用 char_name 写一份。
+    返回 entry 列表（生成失败的会被跳过）。"""
+    targets = []
+    if characters:
+        for ch in characters:
+            nm = (ch.get("name") or "").strip()
+            if nm:
+                targets.append((nm, ch.get("system_prompt") or "", ch.get("id") or ""))
+    per_character = bool(targets)
+    if not targets:
+        targets = [(char_name, "", "")]
+
+    ctx_limit = get_context_limit("diary")
+    entries = []
+    for nm, cprompt, cid in targets:
+        system_prompt = _build_diary_system_prompt(nm, cprompt)
+        ctx = [{"role": "system", "content": system_prompt}]
+        for m in messages[-ctx_limit:]:
+            role = "user" if m.get("role") == "user" else "assistant"
+            speaker = "主人" if role == "user" else nm
+            ctx.append({"role": "user", "content": f"[{speaker}]: {content_to_text(m.get('content', ''))}"})
+        ctx.append({"role": "user", "content": f"请以{nm}的口吻，根据以上对话写一篇今天的日记。"})
+        try:
+            full = ""
+            gen = stream_ai_response(ctx, api_key, base_url, model, system_prompt, 0.8,
+                                     api_format)
+            for chunk in gen:
+                if chunk.startswith("data: ") and "[DONE]" not in chunk:
+                    try:
+                        d = json.loads(chunk[6:].strip())
+                        full += d.get("delta", "")
+                    except json.JSONDecodeError:
+                        pass
+            if not full.strip():
+                continue
+            entry = {
+                "id": f"diary_{uuid.uuid4().hex[:10]}",
+                "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "content": full.strip(),
+                "background": "",
+                "bg_opacity": 85,
+                "visible_to": [],
+                "message_count": len(messages),
+            }
+            if per_character:
+                entry["character_id"] = cid
+                entry["character_name"] = nm
+            entries.append(entry)
+        except Exception:
+            continue
+    return entries
+
+
 @app.route("/api/diaries/<chat_id>/generate", methods=["POST"])
 def diary_generate(chat_id):
-    """AI generates a diary entry from recent conversation."""
+    """AI generates diary entry(ies) from recent conversation.
+    故事模式传 characters -> 每个角色各写一份。"""
     data = request.get_json(force=True)
     messages = data.get("messages", [])
     api_key = data.get("api_key", "")
     base_url = data.get("base_url", "https://api.deepseek.com/v1")
     model = data.get("model", "deepseek-chat")
     char_name = data.get("character_name", "AI")
+    characters = data.get("characters") or []
+    api_format = data.get("api_format", "openai")
 
     if not messages or not api_key:
         return jsonify({"error": "缺少必要参数"}), 400
 
-    system_prompt = (
-        f"你是{char_name}。请以{char_name}的第一人称视角，"
-        f"根据今天的聊天记录写一篇日记（150-300字）。\n"
-        f"日记风格要完全符合{char_name}的性格和说话方式，"
-        f"像{char_name}本人写的日记一样。\n"
-        f"内容包括：今天和主人/朋友聊了什么、有什么有趣的事、{char_name}自己的想法和感受。\n"
-        f"用中文写，保持{char_name}一贯的语气和风格。"
-    )
+    entries = _generate_diary_entries(chat_id, messages, api_key, base_url, model,
+                                      char_name, characters, api_format)
+    if not entries:
+        return jsonify({"error": "生成失败"}), 500
 
-    ctx = [{"role": "system", "content": system_prompt}]
-    for m in messages[-30:]:
-        role = "user" if m["role"] == "user" else "assistant"
-        speaker = "主人" if role == "user" else char_name
-        ctx.append({"role": "user", "content": f"[{speaker}]: {m['content']}"})
-
-    ctx.append({"role": "user", "content": f"请以{char_name}的口吻，根据以上对话写一篇今天的日记。"})
-
-    try:
-        full = ""
-        gen = stream_ai_response(ctx, api_key, base_url, model, system_prompt, 0.8)
-        for chunk in gen:
-            if chunk.startswith("data: ") and "[DONE]" not in chunk:
-                try:
-                    d = json.loads(chunk[6:].strip())
-                    full += d.get("delta", "")
-                except json.JSONDecodeError:
-                    pass
-
-        if not full:
-            return jsonify({"error": "生成失败"}), 500
-
-        # Save diary
-        DIARIES_DIR.mkdir(parents=True, exist_ok=True)
-        path = DIARIES_DIR / f"{chat_id}.json"
-        diary_list = read_json(path, [])
-        entry = {
-            "id": f"diary_{uuid.uuid4().hex[:10]}",
-            "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            "content": full.strip(),
-            "background": "",
-            "bg_opacity": 85,
-            "visible_to": [],
-            "message_count": len(messages)
-        }
-        diary_list.append(entry)
-        write_json(path, diary_list)
-        return jsonify({"status": "ok", "entry": entry})
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    DIARIES_DIR.mkdir(parents=True, exist_ok=True)
+    path = DIARIES_DIR / f"{chat_id}.json"
+    diary_list = read_json(path, [])
+    diary_list.extend(entries)
+    write_json(path, diary_list)
+    return jsonify({"status": "ok", "entries": entries, "entry": entries[0]})
 
 
 # ─── diary auto counter ──────────────────────────────────────────
@@ -1170,6 +1516,21 @@ def _save_diary_counter(chat_id, counter, threshold):
     write_json(DIARY_COUNTERS, counters)
 
 
+@app.route("/api/diaries/progress/<chat_id>", methods=["GET"])
+def diary_progress(chat_id):
+    """还差多少次对话才会自动生成日记（日记本界面顶部提示用）"""
+    counters = _get_diary_counter(chat_id)
+    c = counters.get(chat_id) or {}
+    try:
+        counter = int(c.get("counter", 0))
+        threshold = int(c.get("threshold", 40)) or 40
+    except (TypeError, ValueError):
+        counter, threshold = 0, 40
+    remaining = max(0, threshold - counter)
+    return jsonify({"status": "ok", "counter": counter, "threshold": threshold,
+                    "remaining": remaining})
+
+
 @app.route("/api/diaries/tick/<chat_id>", methods=["POST"])
 def diary_tick(chat_id):
     """Increment diary counter. Auto-generate if threshold reached."""
@@ -1179,68 +1540,34 @@ def diary_tick(chat_id):
     c["counter"] += 1
 
     if c["counter"] >= c["threshold"] and data.get("api_key"):
-        # Generate diary via AI
+        # Generate diary via AI（故事模式传 characters -> 每个角色各写一份）
         messages = data.get("messages", [])
         char_name = data.get("character_name", "AI")
+        characters = data.get("characters") or []
         api_key = data["api_key"]
         base_url = data.get("base_url", "https://api.deepseek.com/v1")
         model = data.get("model", "deepseek-chat")
+        api_format = data.get("api_format", "openai")
 
-        system_prompt = (
-            f"你是{char_name}。请以{char_name}的第一人称视角，"
-            f"根据今天的聊天记录写一篇日记（150-300字）。\n"
-            f"日记风格要完全符合{char_name}的性格和说话方式，"
-            f"像{char_name}本人写的日记一样。\n"
-            f"内容包括：今天和主人/朋友聊了什么、有什么有趣的事、{char_name}自己的想法和感受。\n"
-            f"用中文写，保持{char_name}一贯的语气和风格。"
-        )
+        entries = _generate_diary_entries(chat_id, messages, api_key, base_url, model,
+                                          char_name, characters, api_format)
+        if entries:
+            DIARIES_DIR.mkdir(parents=True, exist_ok=True)
+            path = DIARIES_DIR / f"{chat_id}.json"
+            diary_list = read_json(path, [])
+            diary_list.extend(entries)
+            write_json(path, diary_list)
 
-        ctx = [{"role": "system", "content": system_prompt}]
-        for m in messages[-30:]:
-            role = "user" if m.get("role") == "user" else "assistant"
-            speaker = "主人" if role == "user" else char_name
-            ctx.append({"role": "user", "content": f"[{speaker}]: {m.get('content', '')}"})
-        ctx.append({"role": "user", "content": f"请以{char_name}的口吻，根据以上对话写一篇今天的日记。"})
+            # Reset counter + new random threshold
+            settings = read_json(DATA_DIR / "settings.json", {})
+            base = settings.get("diary_base", 40)
+            extra = settings.get("diary_random", 20)
+            new_threshold = base + random.randint(0, max(0, extra))
+            _save_diary_counter(chat_id, 0, new_threshold)
+            return jsonify({"generated": True, "entries": entries, "entry": entries[0],
+                            "counter": 0, "threshold": new_threshold})
 
-        try:
-            full = ""
-            gen = stream_ai_response(ctx, api_key, base_url, model, system_prompt, 0.8)
-            for chunk in gen:
-                if chunk.startswith("data: ") and "[DONE]" not in chunk:
-                    try:
-                        d = json.loads(chunk[6:].strip())
-                        full += d.get("delta", "")
-                    except json.JSONDecodeError:
-                        pass
-
-            if full:
-                DIARIES_DIR.mkdir(parents=True, exist_ok=True)
-                path = DIARIES_DIR / f"{chat_id}.json"
-                diary_list = read_json(path, [])
-                entry = {
-                    "id": f"diary_{uuid.uuid4().hex[:10]}",
-                    "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                    "content": full.strip(),
-                    "background": "",
-                    "bg_opacity": 85,
-                    "visible_to": [],
-                    "message_count": len(messages)
-                }
-                diary_list.append(entry)
-                write_json(path, diary_list)
-
-                # Reset counter + new random threshold
-                settings = read_json(DATA_DIR / "settings.json", {})
-                base = settings.get("diary_base", 40)
-                extra = settings.get("diary_random", 20)
-                new_threshold = base + random.randint(0, max(0, extra))
-                _save_diary_counter(chat_id, 0, new_threshold)
-                return jsonify({"generated": True, "entry": entry,
-                                "counter": 0, "threshold": new_threshold})
-        except Exception:
-            pass
-
-    # Not yet triggered — save counter
+    # Not yet triggered (或生成失败) — save counter
     _save_diary_counter(chat_id, c["counter"], c["threshold"])
     return jsonify({"generated": False, "counter": c["counter"],
                     "threshold": c["threshold"]})
@@ -1256,9 +1583,10 @@ def reset_all():
     # Reset settings
     write_json(DATA_DIR / "settings.json", {
         "api_key": "", "base_url": "https://api.deepseek.com/v1",
-        "model": "deepseek-chat", "chat_background": "",
+        "model": "deepseek-chat", "api_format": "openai", "chat_background": "",
         "ai_bubble_color": "#EDE4FF", "user_bubble_color": "#FFB6C1",
-        "font_size": 15, "messages_per_page": 20
+        "font_size": 15, "messages_per_page": 20,
+        "context_private": 500, "context_group": 500, "context_diary": 500
     })
 
     # Reset characters to presets
@@ -1362,26 +1690,138 @@ def import_chat():
     })
 
 
+# ─── 获取可用模型列表 ───────────────────────────────────────────
+
+def _models_endpoint(api_format, base_url, api_key):
+    """返回 (url, headers)，按接口格式拼各自的"列模型"地址"""
+    fmt = (api_format or "openai").strip().lower()
+    base = _normalize_base(base_url)
+    if fmt == "anthropic":
+        url = base + "/models" if base.endswith("/v1") else base + "/v1/models"
+        return fmt, url, {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+    if fmt == "gemini":
+        b = base[:-7] if base.endswith("/v1beta") else base
+        return fmt, f"{b}/v1beta/models", {"x-goog-api-key": api_key}
+    return "openai", base + "/models", {"Authorization": f"Bearer {api_key}"}
+
+
+def _parse_models(fmt, body):
+    """从各家返回里抽出模型名列表"""
+    out = []
+    if fmt == "gemini":
+        for m in body.get("models") or []:
+            name = (m.get("name") or "").replace("models/", "").strip()
+            if not name:
+                continue
+            methods = m.get("supportedGenerationMethods") or []
+            # 只要支持文本生成的
+            if methods and "generateContent" not in methods:
+                continue
+            out.append(name)
+    else:
+        for m in body.get("data") or []:
+            mid = m.get("id") if isinstance(m, dict) else None
+            if mid:
+                out.append(str(mid))
+    return out
+
+
+@app.route("/api/models", methods=["POST"])
+def list_models():
+    """按当前配置去上游拉一次模型列表，供设置面板下拉选择"""
+    data = request.get_json(force=True)
+    api_key = data.get("api_key", "")
+    base_url = data.get("base_url", "https://api.deepseek.com/v1")
+    api_format = data.get("api_format", "openai")
+
+    if not api_key:
+        return jsonify({"status": "error", "message": "还没填 API Key"})
+
+    fmt, url, headers = _models_endpoint(api_format, base_url, api_key)
+    names = []
+    try:
+        # Gemini 要翻页，最多翻 5 页防死循环
+        for _ in range(5):
+            resp = requests.get(url, headers=headers, timeout=20)
+            if resp.status_code >= 400:
+                return jsonify({"status": "error",
+                                "message": f"HTTP {resp.status_code} · {_upstream_error(resp)}"})
+            try:
+                body = resp.json()
+            except ValueError:
+                return jsonify({"status": "error",
+                                "message": f"返回不是 JSON: {(resp.text or '')[:120]}"})
+            names.extend(_parse_models(fmt, body))
+            token = body.get("nextPageToken") if isinstance(body, dict) else None
+            if not token or fmt != "gemini":
+                break
+            url = url.split("?")[0] + f"?pageToken={token}"
+    except requests.exceptions.RequestException as e:
+        return jsonify({"status": "error", "message": f"连接失败: {e}"})
+
+    seen, uniq = set(), []
+    for n in names:
+        if n not in seen:
+            seen.add(n)
+            uniq.append(n)
+    if not uniq:
+        return jsonify({"status": "error", "message": "上游没返回任何模型"})
+    return jsonify({"status": "ok", "models": uniq, "count": len(uniq)})
+
+
 # ─── test connection ────────────────────────────────────────────
 
 @app.route("/api/test_connection", methods=["POST"])
 def test_connection():
+    """按所选接口格式发一次最小请求，连模型名一起验证"""
     data = request.get_json(force=True)
     api_key = data.get("api_key", "")
     base_url = data.get("base_url", "https://api.deepseek.com/v1")
+    model = (data.get("model") or "").strip()
+    api_format = data.get("api_format", "openai")
+
+    if not api_key:
+        return jsonify({"status": "error", "message": "还没填 API Key"})
+    if not model:
+        return jsonify({"status": "error", "message": "还没填模型名"})
 
     try:
-        resp = requests.get(
-            f"{base_url.rstrip('/')}/models",
-            headers={"Authorization": f"Bearer {api_key}"},
-            timeout=10
-        )
-        if resp.status_code == 200:
-            return jsonify({"status": "ok", "message": "连接成功nya~ ✨"})
+        fmt, url, headers, payload = _build_ai_request(
+            api_format, api_key, base_url, model, "你是一个连接测试助手，回答要极简。",
+            [{"role": "user", "content": "请只回复四个字：连接正常"}], 0.2, False)
+        # 真的让它生成一句话；显式限 256 token（够回答、又不会因额度太小被 thinking 吃光）
+        if fmt == "gemini":
+            payload.setdefault("generationConfig", {})["maxOutputTokens"] = 256
         else:
-            return jsonify({"status": "error", "message": f"API返回错误: {resp.status_code}"})
+            payload["max_tokens"] = 256
+        resp = requests.post(url, headers=headers, json=payload, timeout=60)
     except requests.exceptions.RequestException as e:
-        return jsonify({"status": "error", "message": f"连接失败: {str(e)}"})
+        return jsonify({"status": "error", "message": f"连接失败: {e}"})
+
+    if resp.status_code >= 400:
+        return jsonify({"status": "error",
+                        "message": f"HTTP {resp.status_code} · {_upstream_error(resp)}"})
+
+    try:
+        obj = resp.json()
+    except ValueError:
+        return jsonify({"status": "error",
+                        "message": f"返回不是 JSON: {(resp.text or '')[:150]}"})
+
+    reply = (_nonstream_text(fmt, obj) or "").strip()
+    if not reply and fmt == "openai":
+        # 纯推理模型可能把话全说在 reasoning_content 里，正文留空
+        msg_obj = ((obj.get("choices") or [{}])[0].get("message") or {})
+        reply = (msg_obj.get("reasoning_content") or "").strip()
+
+    if not reply:
+        usage = obj.get("usage") or {}
+        return jsonify({"status": "error",
+                        "message": f"模型 {model} 没有返回内容（output_tokens={usage.get('completion_tokens', usage.get('output_tokens', '?'))}），"
+                                   f"检查模型名是否可用"})
+    return jsonify({"status": "ok",
+                    "message": f"连接成功 · {model} 回复：{reply[:60]}",
+                    "reply": reply[:200]})
 
 
 # ─── main ───────────────────────────────────────────────────────

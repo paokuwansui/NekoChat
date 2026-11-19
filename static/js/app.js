@@ -7,10 +7,11 @@ const AppState = {
   user: { name: '我', avatar: '' },
   settings: {
     api_key: '', base_url: 'https://api.deepseek.com/v1',
-    model: 'deepseek-chat', chat_background: '',
+    model: 'deepseek-chat', api_format: 'openai', chat_background: '',
     ai_bubble_color: '#EDE4FF', user_bubble_color: '#FFB6C1',
     font_size: 15, messages_per_page: 20, bg_opacity: 0.35,
-    bubble_opacity: 1, diary_base: 40, diary_random: 20
+    bubble_opacity: 1, diary_base: 40, diary_random: 20,
+    context_private: 500, context_group: 500, context_diary: 500
   },
   characters: [],
   groups: [],
@@ -296,6 +297,7 @@ async function switchToChat(chatId, type, mode, target) {
   // Focus input
   document.getElementById('message-input').focus();
   applySettings(); // update background per character
+  if (typeof renderPendingImages === 'function') renderPendingImages();
 }
 
 function updateChatHeader() {
@@ -406,12 +408,13 @@ function renderMessages() {
         senderHtml = `<div class="msg-sender">${charName}</div>`;
       }
     }
+    const msgImgs = (msg.images || []).map(u => `<img src="${u}" class="bubble-img">`).join('');
     return `
       <div class="message-row ${isUser ? 'user' : ''}">
         ${avatarHtml}
         <div class="msg-body">
           ${senderHtml}
-          <div class="msg-bubble ${bubbleClass}">${escapeHtml(msg.content)}</div>
+          <div class="msg-bubble ${bubbleClass}">${escapeHtml(msg.content)}${msgImgs}</div>
           <div class="msg-time">${msg.timestamp || ''}</div>
         </div>
       </div>
@@ -433,7 +436,7 @@ function scrollToBottom() {
 }
 
 // ── Add message to DOM ──────────────────────────
-function addMessageToDom(role, content, charName, isStory) {
+function addMessageToDom(role, content, charName, isStory, images = []) {
   const container = document.getElementById('messages-list');
   const ac = AppState.activeChat;
   const isUser = role === 'user';
@@ -462,11 +465,14 @@ function addMessageToDom(role, content, charName, isStory) {
 
   const row = document.createElement('div');
   row.className = `message-row ${isUser ? 'user' : ''}`;
+  const imgHtml = (images && images.length)
+    ? images.map(u => `<img src="${u}" class="bubble-img">`).join('')
+    : '';
   row.innerHTML = `
     ${avatarHtml}
     <div class="msg-body">
       ${senderHtml}
-      <div class="msg-bubble ${bubbleClass}">${escapeHtml(content)}</div>
+      <div class="msg-bubble ${bubbleClass}">${escapeHtml(content)}${imgHtml}</div>
       <div class="msg-time">${time}</div>
     </div>
   `;
