@@ -207,6 +207,7 @@ async function injectDiaryContext(charIds) {
 async function sendPrivateMessage(message) {
   const ac = AppState.activeChat;
   const isStory = ac.mode === 'story';
+  const meta = getStoryMeta(ac.chat_id);  // 故事元信息（私聊下为空，用于统一取 title/background）
 
   // Create streaming bubble
   const { row: streamRow, contentEl: streamContent } = createStreamingBubble(null, 'main');
