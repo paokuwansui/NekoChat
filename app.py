@@ -77,10 +77,16 @@ $history_text
 严格按照以下JSON格式，只输出JSON，不要输出其他内容：
 $json_shape"""
 
-# 群聊：被 @ 后的二次回复
-GROUP_MENTION_PROMPT = """【上文】
-$reply_name：$reply_content
+# 群聊：被 @ 后的二次回复（带上完整群聊上下文，被@的人才能看到前因后果）
+GROUP_MENTION_PROMPT = """【群聊信息】
+群名：$group_name
 
+【成员角色设定】
+$members_desc
+【聊天记录】
+$history_text
+【本轮群聊】
+$round_text
 【被@的人】
 $target_name 被 @了，请以 $target_name 的身份简短回复（2-3句话，不要带角色名前缀）
 
@@ -1126,11 +1132,21 @@ def chat_group():
     ctx_limit = get_context_limit("group")
     # 可见日记单独传递，不计入上下文条数，始终放在最前
     diary_ctx = data.get("diary_context") or []
+    entries = diary_ctx + history[-ctx_limit:]
     history_text = ""
-    for h in (diary_ctx + history[-ctx_limit:]):
+    for h in entries:
         speaker = h.get("character_name", "我" if h.get("role") == "user" else "AI")
         history_text += f"{speaker}：{content_to_text(h.get('content', ''))}\n"
-    history_text += f"我：{message}\n"
+    # 前端已把这条用户消息放进 chat_history，这里只在历史里没有时才追加，
+    # 否则用户发一句会被模型看到两句
+    last = entries[-1] if entries else None
+    already_has_message = bool(
+        isinstance(last, dict)
+        and last.get("role") == "user"
+        and content_to_text(last.get("content", "")).strip() == (message or "").strip()
+    )
+    if not already_has_message:
+        history_text += f"我：{message}\n"
 
     # 群聊没有单独的系统提示词，只有通用提示词
     system_prompt = compose_system_prompt("")
@@ -1202,6 +1218,8 @@ def chat_group():
         # 第4步：检测@提及 → 二次请求
         chars_all = read_json(DATA_DIR / "characters.json", [])
         name_to_id = {c["name"]: c["id"] for c in chars_all}
+        # 本轮所有回复拼成文本，供被@的人看到完整上下文
+        round_text = "".join(f"{r['name']}：{r['content']}\n" for r in all_replies)
         for reply in all_replies:
             for name, cid in name_to_id.items():
                 if f"@{name}" in reply["content"] and cid != reply["id"]:
@@ -1210,8 +1228,10 @@ def chat_group():
                         continue
                     at_prompt = _fill(
                         GROUP_MENTION_PROMPT,
-                        reply_name=reply["name"],
-                        reply_content=reply["content"],
+                        group_name=group["name"],
+                        members_desc=all_chars_desc,
+                        history_text=history_text,
+                        round_text=round_text,
                         target_name=name,
                     )
                     try:
