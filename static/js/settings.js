@@ -97,9 +97,18 @@ document.addEventListener('DOMContentLoaded', () => {
 function openSettings() {
   document.getElementById('settings-panel').classList.add('open');
   loadSettingsForm();
+  loadCommonPrompt();
   renderSettingsCharList();
   renderSettingsGroupList();
   renderSettingsStoryList();
+}
+
+async function loadCommonPrompt() {
+  try {
+    const data = await apiGet('/api/common_prompt');
+    const el = document.getElementById('set-common-prompt');
+    if (el) el.value = data.prompt || '';
+  } catch (e) { /* ignore */ }
 }
 
 function closeSettings() {
@@ -380,6 +389,9 @@ async function saveSettings() {
   AppState.user = userData;
 
   try {
+    await apiPost('/api/common_prompt', {
+      prompt: (document.getElementById('set-common-prompt')?.value || '')
+    });
     await apiPost('/api/settings', data);
     await apiPost('/api/user_profile', userData);
     showToast('设置保存成功nya~ 💾');

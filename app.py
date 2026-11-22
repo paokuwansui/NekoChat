@@ -10,6 +10,7 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
+from string import Template
 
 from flask import Flask, jsonify, request, Response, send_from_directory, stream_with_context
 import requests
@@ -23,6 +24,92 @@ UPLOADS_DIR = BASE_DIR / "uploads"
 # 确保目录存在
 for d in [DATA_DIR, HISTORY_DIR, UPLOADS_DIR, UPLOADS_DIR / "avatars", UPLOADS_DIR / "backgrounds"]:
     d.mkdir(parents=True, exist_ok=True)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  内置提示词（全部集中在这里，直接改下面的文字即可）
+#  - 占位符写作 $名字，由 _fill() 代入
+#  - 这里是"内置"部分；设置面板里的「通用提示词」会拼在它们前面
+# ══════════════════════════════════════════════════════════════════════════════
+
+# 私聊：角色身份
+PRIVATE_SYSTEM_PROMPT = "你是$char_name，$char_prompt"
+
+# 故事模式：叙事系统提示
+STORY_SYSTEM_PROMPT = """你是$char_name，$char_prompt
+
+【重要：叙事模式】
+你正在参与一个互动故事。请用小说叙事的方式回复，包括：
+- 环境描写：场景、氛围、光线、声音等
+- 动作描写：角色的肢体动作、表情变化、细节行为
+- 心理描写：角色的内心感受和情绪变化
+- 对话描写：自然地融入对话，但对话只是叙事的一部分
+
+【背景故事】
+$story_background
+
+【叙事风格】
+$narrative_style
+
+请注意：
+- 每次回复控制在2-4段
+- 对话和叙事自然地交织在一起
+- 保持角色个性，不要OOC（脱离角色设定）
+- 用户输入的是"故事中发生的事"，请据此推进剧情"""
+
+# 群聊：一次性生成全体成员回复
+GROUP_PROMPT = """【群聊信息】
+群名：$group_name
+
+【成员角色设定】
+$members_desc
+【群聊规则】
+- 用各自角色身份自然参与讨论，回复简短（2-4句话）
+- 可以直接对话，也可以用 @名字 来点名某人
+
+【本次需要回复的成员】（共$responder_count人）
+$responder_names
+
+【聊天记录】
+$history_text
+【输出要求】
+请以JSON格式一次性输出所有成员的回复。回复顺序要随机（不要按名字字母序）。
+严格按照以下JSON格式，只输出JSON，不要输出其他内容：
+$json_shape"""
+
+# 群聊：被 @ 后的二次回复
+GROUP_MENTION_PROMPT = """【上文】
+$reply_name：$reply_content
+
+【被@的人】
+$target_name 被 @了，请以 $target_name 的身份简短回复（2-3句话，不要带角色名前缀）
+
+只输出JSON：{"content": "回复内容"}"""
+
+# 日记：角色第一人称身份（有性格设定 / 无设定两种写法）
+DIARY_PERSONA = "你是$char_name。"
+DIARY_PERSONA_WITH_PROMPT = "你是$char_name，$char_prompt"
+
+# 日记：系统提示正文（$persona 由上面两行填充）
+DIARY_SYSTEM_PROMPT = """$persona
+请以$char_name的第一人称视角，根据今天的聊天记录写一篇日记（150-300字）。
+日记风格要完全符合$char_name的性格和说话方式，像$char_name本人写的日记一样。
+内容包括：今天和主人/朋友聊了什么、有什么有趣的事、$char_name自己的想法和感受。
+用中文写，保持$char_name一贯的语气和风格。"""
+
+# 日记：附在对话记录之后的收尾指令
+DIARY_INSTRUCTION = "请以$char_name的口吻，根据以上对话写一篇今天的日记。"
+
+# 测试连接（不拼接通用提示词）
+TEST_CONNECTION_SYSTEM_PROMPT = "你是一个连接测试助手，回答要极简。"
+
+# 导入对话时写进历史的记忆前缀
+IMPORT_MEMORY_PREFIX = "【以下是导入的历史对话记忆，请在后续对话中参考这些内容】\n\n"
+
+
+def _fill(template, **kwargs):
+    """用 $名字 占位符填充提示词模板（safe_substitute：不认识的 $ 原样保留）"""
+    return Template(template).safe_substitute(**kwargs)
 
 
 # ─── helpers ────────────────────────────────────────────────────
@@ -113,6 +200,25 @@ def extract_images(content):
 def build_storage_text(text, images):
     """文本 + 图片(data URL) -> 可存入 history txt 的单行串(图片用 [[IMG]]..[[/IMG]] 标记)"""
     return (text or "") + "".join(f"\n[[IMG]]{u}[[/IMG]]" for u in (images or []))
+
+
+# ─── 通用提示词（独立文件，拼接到每个请求的 system 前面） ─────────
+COMMON_PROMPT_FILE = DATA_DIR / "common_prompt.json"
+
+
+def get_common_prompt():
+    data = read_json(COMMON_PROMPT_FILE, {"prompt": ""})
+    if isinstance(data, dict):
+        return (data.get("prompt") or "").strip()
+    return ""
+
+
+def compose_system_prompt(system_prompt):
+    """通用提示词 + 当前系统提示词（任一为空则只用另一个）"""
+    common = get_common_prompt()
+    own = (system_prompt or "").strip()
+    parts = [p for p in (common, own) if p]
+    return "\n\n".join(parts)
 
 
 def get_character(char_id):
@@ -257,28 +363,14 @@ def extract_mentions(message, group):
 
 
 def build_story_prompt(character, story_background, narrative_style):
-    """构造故事模式的 system prompt"""
-    narrative = narrative_style or "自然流畅"
-    return f"""你是{character['name']}，{character['system_prompt']}
-
-【重要：叙事模式】
-你正在参与一个互动故事。请用小说叙事的方式回复，包括：
-- 环境描写：场景、氛围、光线、声音等
-- 动作描写：角色的肢体动作、表情变化、细节行为
-- 心理描写：角色的内心感受和情绪变化
-- 对话描写：自然地融入对话，但对话只是叙事的一部分
-
-【背景故事】
-{story_background}
-
-【叙事风格】
-{narrative}
-
-请注意：
-- 每次回复控制在2-4段
-- 对话和叙事自然地交织在一起
-- 保持角色个性，不要OOC（脱离角色设定）
-- 用户输入的是"故事中发生的事"，请据此推进剧情"""
+    """构造故事模式的 system prompt（模板见文件开头 STORY_SYSTEM_PROMPT）"""
+    return _fill(
+        STORY_SYSTEM_PROMPT,
+        char_name=character["name"],
+        char_prompt=character["system_prompt"],
+        story_background=story_background,
+        narrative_style=narrative_style or "自然流畅",
+    )
 
 
 def _normalize_base(base_url, default="https://api.deepseek.com/v1"):
@@ -562,6 +654,17 @@ def settings():
         existing.update(data)
         write_json(DATA_DIR / "settings.json", existing)
         return jsonify({"status": "ok"})
+
+
+# ─── common prompt (通用提示词) ──────────────────────────────────
+
+@app.route("/api/common_prompt", methods=["GET", "POST"])
+def common_prompt():
+    if request.method == "GET":
+        return jsonify({"prompt": get_common_prompt()})
+    data = request.get_json(force=True) or {}
+    write_json(COMMON_PROMPT_FILE, {"prompt": data.get("prompt", "")})
+    return jsonify({"status": "ok"})
 
 
 # ─── user profile ───────────────────────────────────────────────
@@ -864,7 +967,12 @@ def chat_private():
         narrative_style = data.get("narrative_style", "自然流畅")
         system_prompt = build_story_prompt(character, story_bg, narrative_style)
     else:
-        system_prompt = f"你是{character['name']}，{character['system_prompt']}"
+        system_prompt = _fill(PRIVATE_SYSTEM_PROMPT,
+                              char_name=character["name"],
+                              char_prompt=character["system_prompt"])
+
+    # 通用提示词 + 当前系统提示词（测试连接不经过这里）
+    system_prompt = compose_system_prompt(system_prompt)
 
     temperature = data.get("temperature", character.get("temperature", 0.9))
 
@@ -1024,25 +1132,22 @@ def chat_group():
         history_text += f"{speaker}：{content_to_text(h.get('content', ''))}\n"
     history_text += f"我：{message}\n"
 
-    # 构建一次性 prompt
-    prompt = (
-        f"【群聊信息】\n"
-        f"群名：{group['name']}\n\n"
-        f"【成员角色设定】\n"
-        f"{all_chars_desc}\n"
-        f"【群聊规则】\n"
-        f"- 用各自角色身份自然参与讨论，回复简短（2-4句话）\n"
-        f"- 可以直接对话，也可以用 @名字 来点名某人\n\n"
-        f"【本次需要回复的成员】（共{len(responders)}人）\n"
-        f"{names}\n\n"
-        f"【聊天记录】\n"
-        f"{history_text}\n"
-        f"【输出要求】\n"
-        f"请以JSON格式一次性输出所有成员的回复。回复顺序要随机（不要按名字字母序）。\n"
-        f"严格按照以下JSON格式，只输出JSON，不要输出其他内容：\n"
-        f'{{"replies": ['
-        + ",".join(f'{{"id": "{c["id"]}", "content": "...（{c["name"]}的回复，不要带角色名前缀）"}}' for c in responders)
-        + f']}}'
+    # 群聊没有单独的系统提示词，只有通用提示词
+    system_prompt = compose_system_prompt("")
+
+    # 构建一次性 prompt（模板见文件开头 GROUP_PROMPT）
+    json_shape = '{"replies": [' + ",".join(
+        f'{{"id": "{c["id"]}", "content": "...（{c["name"]}的回复，不要带角色名前缀）"}}'
+        for c in responders
+    ) + ']}'
+    prompt = _fill(
+        GROUP_PROMPT,
+        group_name=group["name"],
+        members_desc=all_chars_desc,
+        responder_count=len(responders),
+        responder_names=names,
+        history_text=history_text,
+        json_shape=json_shape,
     )
 
     msg_count = len(read_history(chat_id))
@@ -1060,7 +1165,7 @@ def chat_group():
                 msg_content = prompt
             full = _call_ai_nonstream(api_key, base_url, model,
                 [{"role": "user", "content": msg_content}], 0.9,
-                api_format=api_format)
+                api_format=api_format, system_prompt=system_prompt)
             parsed = _extract_json(full)
             raw_replies = parsed.get("replies", [])
         except Exception as e:
@@ -1103,17 +1208,16 @@ def chat_group():
                     target = get_character(cid)
                     if not target:
                         continue
-                    at_prompt = (
-                        f"【上文】\n"
-                        f"{reply['name']}：{reply['content']}\n\n"
-                        f"【被@的人】\n"
-                        f"{name} 被 @了，请以 {name} 的身份简短回复（2-3句话，不要带角色名前缀）\n\n"
-                        f"只输出JSON：{{\"content\": \"回复内容\"}}"
+                    at_prompt = _fill(
+                        GROUP_MENTION_PROMPT,
+                        reply_name=reply["name"],
+                        reply_content=reply["content"],
+                        target_name=name,
                     )
                     try:
                         at_full = _call_ai_nonstream(api_key, base_url, model,
                             [{"role": "user", "content": at_prompt}], 0.9,
-                            api_format=api_format)
+                            api_format=api_format, system_prompt=system_prompt)
                         at_json = _extract_json(at_full)
                         at_content = (at_json.get("content") or "").strip()
                         if at_content:
@@ -1401,14 +1505,12 @@ def diaries_visible(char_id):
 
 
 def _build_diary_system_prompt(char_name, char_prompt=""):
-    head = f"你是{char_name}，{char_prompt}\n" if char_prompt else f"你是{char_name}。"
-    return (
-        head +
-        f"请以{char_name}的第一人称视角，根据今天的聊天记录写一篇日记（150-300字）。\n"
-        f"日记风格要完全符合{char_name}的性格和说话方式，像{char_name}本人写的日记一样。\n"
-        f"内容包括：今天和主人/朋友聊了什么、有什么有趣的事、{char_name}自己的想法和感受。\n"
-        f"用中文写，保持{char_name}一贯的语气和风格。"
-    )
+    """日记系统提示（模板见文件开头 DIARY_* 常量）"""
+    if char_prompt:
+        persona = _fill(DIARY_PERSONA_WITH_PROMPT, char_name=char_name, char_prompt=char_prompt)
+    else:
+        persona = _fill(DIARY_PERSONA, char_name=char_name)
+    return _fill(DIARY_SYSTEM_PROMPT, persona=persona, char_name=char_name)
 
 
 def _generate_diary_entries(chat_id, messages, api_key, base_url, model,
@@ -1428,13 +1530,14 @@ def _generate_diary_entries(chat_id, messages, api_key, base_url, model,
     ctx_limit = get_context_limit("diary")
     entries = []
     for nm, cprompt, cid in targets:
-        system_prompt = _build_diary_system_prompt(nm, cprompt)
-        ctx = [{"role": "system", "content": system_prompt}]
+        # 通用提示词 + 日记提示词；system 只由 stream_ai_response 注入一次，避免重复
+        system_prompt = compose_system_prompt(_build_diary_system_prompt(nm, cprompt))
+        ctx = []
         for m in messages[-ctx_limit:]:
             role = "user" if m.get("role") == "user" else "assistant"
             speaker = "主人" if role == "user" else nm
             ctx.append({"role": "user", "content": f"[{speaker}]: {content_to_text(m.get('content', ''))}"})
-        ctx.append({"role": "user", "content": f"请以{nm}的口吻，根据以上对话写一篇今天的日记。"})
+        ctx.append({"role": "user", "content": _fill(DIARY_INSTRUCTION, char_name=nm)})
         try:
             full = ""
             gen = stream_ai_response(ctx, api_key, base_url, model, system_prompt, 0.8,
@@ -1589,6 +1692,9 @@ def reset_all():
         "context_private": 500, "context_group": 500, "context_diary": 500
     })
 
+    # Reset common prompt
+    write_json(COMMON_PROMPT_FILE, {"prompt": ""})
+
     # Reset characters to presets
     write_json(DATA_DIR / "characters.json", [
         {"id": "neko-chan", "name": "Neko酱", "avatar": "",
@@ -1666,7 +1772,7 @@ def import_chat():
         upsert_chat_index(entry)
 
     # 构建记忆消息
-    prefix = "【以下是导入的历史对话记忆，请在后续对话中参考这些内容】\n\n"
+    prefix = IMPORT_MEMORY_PREFIX
     memory_content = prefix + content
 
     # 写入历史文件
@@ -1787,7 +1893,7 @@ def test_connection():
 
     try:
         fmt, url, headers, payload = _build_ai_request(
-            api_format, api_key, base_url, model, "你是一个连接测试助手，回答要极简。",
+            api_format, api_key, base_url, model, TEST_CONNECTION_SYSTEM_PROMPT,
             [{"role": "user", "content": "请只回复四个字：连接正常"}], 0.2, False)
         # 真的让它生成一句话；显式限 256 token（够回答、又不会因额度太小被 thinking 吃光）
         if fmt == "gemini":
