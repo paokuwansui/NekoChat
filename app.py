@@ -1166,8 +1166,6 @@ def chat_group():
         json_shape=json_shape,
     )
 
-    msg_count = len(read_history(chat_id))
-
     def generate():
         all_replies = []
         reply_seq = 0  # 每条回复(含@二次回复)的唯一递增序号, 供前端分气泡/分条
@@ -1215,48 +1213,64 @@ def chat_group():
             append_to_history(chat_id, content, char["name"])
             all_replies.append({"id": char["id"], "name": char["name"], "content": content})
 
-        # 第4步：检测@提及 → 二次请求
+        # 第4步：检测@提及 → 二次请求（可连续 @：a@b 之后 b 再@c 也能触发）
         chars_all = read_json(DATA_DIR / "characters.json", [])
         name_to_id = {c["name"]: c["id"] for c in chars_all}
-        # 本轮所有回复拼成文本，供被@的人看到完整上下文
-        round_text = "".join(f"{r['name']}：{r['content']}\n" for r in all_replies)
-        for reply in all_replies:
+        at_replies = []                            # 本轮二次回复
+        pending = [(r, 1) for r in all_replies]    # (回复, 层级)
+        MAX_AT_DEPTH = 15                          # 最多连续 @ 15 层
+        MAX_AT_REPLIES = 15                        # 单轮二次回复总上限，防失控
+        while pending and len(at_replies) < MAX_AT_REPLIES:
+            reply, depth = pending.pop(0)
+            if depth > MAX_AT_DEPTH:
+                continue
             for name, cid in name_to_id.items():
-                if f"@{name}" in reply["content"] and cid != reply["id"]:
-                    target = get_character(cid)
-                    if not target:
-                        continue
-                    at_prompt = _fill(
-                        GROUP_MENTION_PROMPT,
-                        group_name=group["name"],
-                        members_desc=all_chars_desc,
-                        history_text=history_text,
-                        round_text=round_text,
-                        target_name=name,
-                    )
-                    try:
-                        at_full = _call_ai_nonstream(api_key, base_url, model,
-                            [{"role": "user", "content": at_prompt}], 0.9,
-                            api_format=api_format, system_prompt=system_prompt)
-                        at_json = _extract_json(at_full)
-                        at_content = (at_json.get("content") or "").strip()
-                        if at_content:
-                            time.sleep(random.uniform(1.0, 2.5))
-                            reply_seq += 1
-                            yield f"data: {json.dumps({'reply_index': reply_seq, 'character_id': cid, 'character_name': name, 'delta': at_content}, ensure_ascii=False)}\n\n"
-                            yield f"data: {json.dumps({'reply_index': reply_seq, 'character_id': cid, 'done': True}, ensure_ascii=False)}\n\n"
-                            append_to_history(chat_id, at_content, name)
-                    except Exception:
-                        pass
+                if len(at_replies) >= MAX_AT_REPLIES:
+                    break
+                if f"@{name}" not in reply["content"] or cid == reply["id"]:
+                    continue
+                target = get_character(cid)
+                if not target:
+                    continue
+                # 本轮已产生的回复(含刚才这条@)都作为上下文
+                round_text = "".join(
+                    f"{r['name']}：{r['content']}\n" for r in all_replies + at_replies
+                )
+                at_prompt = _fill(
+                    GROUP_MENTION_PROMPT,
+                    group_name=group["name"],
+                    members_desc=all_chars_desc,
+                    history_text=history_text,
+                    round_text=round_text,
+                    target_name=name,
+                )
+                try:
+                    at_full = _call_ai_nonstream(api_key, base_url, model,
+                        [{"role": "user", "content": at_prompt}], 0.9,
+                        api_format=api_format, system_prompt=system_prompt)
+                    at_json = _extract_json(at_full)
+                    at_content = (at_json.get("content") or "").strip()
+                    if at_content:
+                        time.sleep(random.uniform(1.0, 2.5))
+                        reply_seq += 1
+                        yield f"data: {json.dumps({'reply_index': reply_seq, 'character_id': cid, 'character_name': name, 'delta': at_content}, ensure_ascii=False)}\n\n"
+                        yield f"data: {json.dumps({'reply_index': reply_seq, 'character_id': cid, 'done': True}, ensure_ascii=False)}\n\n"
+                        append_to_history(chat_id, at_content, name)
+                        new_reply = {"id": cid, "name": name, "content": at_content}
+                        at_replies.append(new_reply)
+                        pending.append((new_reply, depth + 1))  # 继续扫描它的 @
+                except Exception:
+                    pass
 
         # 更新聊天索引
-        last = all_replies[-1] if all_replies else None
+        emitted = all_replies + at_replies
+        last = emitted[-1] if emitted else None
         chat_entry = {
             "chat_id": chat_id, "type": "group", "mode": "chat",
             "target_id": group_id,
             "last_message": f"{last['name']}: {last['content'][:50]}" if last else message[:80],
             "last_time": datetime.now().isoformat(),
-            "message_count": msg_count + sum(1 for _ in all_replies)
+            "message_count": len(read_history(chat_id))
         }
         upsert_chat_index(chat_entry)
         yield "data: [DONE]\n\n"
