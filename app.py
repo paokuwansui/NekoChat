@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """NekoChat — 可爱猫娘多角色聊天器后端"""
 
+import base64
+import binascii
 import json
 import os
 import re
@@ -11,6 +13,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from string import Template
+from urllib.parse import quote, unquote_plus
 
 from flask import Flask, jsonify, request, Response, send_from_directory, stream_with_context
 import requests
@@ -158,6 +161,362 @@ CONTEXT_MAX = 2000
 # gemini: Google Gemini 原生格式
 AI_FORMATS = ("openai", "anthropic", "gemini")
 AI_MAX_TOKENS = 4096
+
+# ─── 聊天编码 ────────────────────────────────────────────────────
+# 输入 / 输出可分别选择。none 表示普通 UTF-8 文本；其余编码只在
+# “聊天”链路上生效：发往 AI 前由 Python 编码，AI 回复后由 Python 解码。
+# 历史文件仍然保存解码后的明文，页面上也始终显示明文。
+ENCODINGS = ("none", "base32", "base64", "base85", "url", "unicode", "double_url")
+ENCODING_LABELS = {
+    "none": "无编码",
+    "base32": "Base32",
+    "base64": "Base64",
+    "base85": "Base85",
+    "url": "URL 编码",
+    "unicode": "Unicode 转义",
+    "double_url": "双层 URL 编码",
+}
+ENCODING_ALIASES = {
+    "": "none",
+    "none": "none",
+    "plain": "none",
+    "text": "none",
+    "base32": "base32",
+    "b32": "base32",
+    "base64": "base64",
+    "b64": "base64",
+    "base85": "base85",
+    "b85": "base85",
+    "url": "url",
+    "urlencode": "url",
+    "url_encoded": "url",
+    "unicode": "unicode",
+    "unicode_escape": "unicode",
+    "unicodeescape": "unicode",
+    "double_url": "double_url",
+    "doubleurl": "double_url",
+    "double-url": "double_url",
+    "url_double": "double_url",
+}
+
+# AI 回复解码失败时的自动重连次数。0 = 不重连；控制面板可改。
+ENCODING_RETRY_DEFAULT = 2
+ENCODING_RETRY_LIMIT = 10
+
+
+def normalize_encoding(value):
+    """把前端/配置里的编码名称归一化，未知值按 none 处理。"""
+    key = (value or "none").strip().lower().replace(" ", "_")
+    return ENCODING_ALIASES.get(key, "none")
+
+
+def _strip_encoded_output(text):
+    """去掉 AI 偶尔加上的 Markdown 代码围栏和包裹引号。"""
+    t = (text or "").strip()
+    if t.startswith("```") and t.endswith("```") and len(t) >= 6:
+        lines = t.splitlines()
+        if lines:
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        t = "\n".join(lines).strip()
+    if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'", '"'):
+        # 只去掉真正的整体包裹引号，避免破坏 JSON / 编码内容本身
+        inner = t[1:-1].strip()
+        if inner and t[0] not in inner and t[-1] not in inner:
+            t = inner
+    return t
+
+
+def encode_chat_text(text, encoding):
+    """按指定编码把 UTF-8 明文变成发往 AI 的文本。"""
+    if not isinstance(text, str) or text == "":
+        return text if isinstance(text, str) else ""
+    enc = normalize_encoding(encoding)
+    if enc == "none":
+        return text
+
+    data = text.encode("utf-8")
+    if enc == "base32":
+        return base64.b32encode(data).decode("ascii")
+    if enc == "base64":
+        return base64.b64encode(data).decode("ascii")
+    if enc == "base85":
+        return base64.b85encode(data).decode("ascii")
+    if enc == "url":
+        return quote(text, safe="")
+    if enc == "double_url":
+        return quote(quote(text, safe=""), safe="")
+    if enc == "unicode":
+        out = []
+        for ch in text:
+            cp = ord(ch)
+            if cp < 0x80 and ch != "\\":
+                out.append(ch)
+            elif cp <= 0xFFFF:
+                out.append(f"\\u{cp:04x}")
+            else:
+                out.append(f"\\U{cp:08x}")
+        return "".join(out)
+    return text
+
+
+def decode_chat_text(text, encoding):
+    """把 AI 输出的编码文本解码成 UTF-8 明文；解码失败会抛 ValueError。"""
+    if not isinstance(text, str):
+        return text
+    enc = normalize_encoding(encoding)
+    if enc == "none":
+        return text
+
+    t = _strip_encoded_output(text)
+    if not t:
+        return ""
+
+    try:
+        if enc == "base32":
+            compact = re.sub(r"\s+", "", t).upper().rstrip("=")
+            compact += "=" * ((8 - len(compact) % 8) % 8)
+            return base64.b32decode(compact, casefold=True).decode("utf-8")
+
+        if enc == "base64":
+            compact = re.sub(r"\s+", "", t).rstrip("=")
+            compact += "=" * ((4 - len(compact) % 4) % 4)
+            try:
+                data = base64.b64decode(compact, validate=True)
+            except (binascii.Error, ValueError):
+                # 兼容 URL-safe Base64 和带少量非标准字符的中转输出
+                data = base64.urlsafe_b64decode(compact)
+            return data.decode("utf-8")
+
+        if enc == "base85":
+            compact = re.sub(r"\s+", "", t)
+            try:
+                data = base64.b85decode(compact)
+            except (binascii.Error, ValueError):
+                data = base64.a85decode(compact, adobe=True)
+            return data.decode("utf-8")
+
+        if enc == "url":
+            return unquote_plus(t, encoding="utf-8", errors="strict")
+
+        if enc == "double_url":
+            once = unquote_plus(t, encoding="utf-8", errors="strict")
+            return unquote_plus(once, encoding="utf-8", errors="strict")
+
+        if enc == "unicode":
+            # 兼容真正的 Unicode 转义（\u4f60）以及直接返回中文的情况。
+            decoded = t.encode("latin-1", "backslashreplace").decode("unicode_escape")
+            return decoded
+    except (UnicodeError, ValueError, binascii.Error) as exc:
+        raise ValueError(f"{ENCODING_LABELS.get(enc, enc)} 解码失败: {exc}") from exc
+
+    return t
+
+
+def _decode_ai_output_safe(text, encoding):
+    """解码 AI 输出；失败时返回原文并附带错误说明，避免整轮聊天不可用。"""
+    enc = normalize_encoding(encoding)
+    if enc == "none":
+        return text, None
+    try:
+        return decode_chat_text(text, enc), None
+    except Exception as exc:
+        return text, str(exc)
+
+
+def _encode_content_for_ai(content, encoding):
+    """编码一条消息的文本内容，保留多模态图片等非文本部分。"""
+    if normalize_encoding(encoding) == "none":
+        return content
+    if isinstance(content, str):
+        return encode_chat_text(content, encoding)
+    if isinstance(content, list):
+        out = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                new_part = dict(part)
+                new_part["text"] = encode_chat_text(part.get("text", ""), encoding)
+                out.append(new_part)
+            else:
+                out.append(part)
+        return out
+    return content
+
+
+def prepare_messages_for_ai(messages, input_encoding, output_encoding):
+    """按角色编码上下文：user 用输入编码，assistant 用输出编码。"""
+    in_enc = normalize_encoding(input_encoding)
+    out_enc = normalize_encoding(output_encoding)
+    prepared = []
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        item = dict(msg)
+        role = item.get("role")
+        if role == "user":
+            item["content"] = _encode_content_for_ai(item.get("content", ""), in_enc)
+        elif role == "assistant":
+            item["content"] = _encode_content_for_ai(item.get("content", ""), out_enc)
+        prepared.append(item)
+    return prepared
+
+
+def build_encoding_protocol_prompt(input_encoding, output_encoding, group=False):
+    """生成附加在 system prompt 末尾的编码协议说明。"""
+    in_enc = normalize_encoding(input_encoding)
+    out_enc = normalize_encoding(output_encoding)
+    if in_enc == "none" and out_enc == "none":
+        return ""
+
+    in_label = ENCODING_LABELS.get(in_enc, in_enc)
+    out_label = ENCODING_LABELS.get(out_enc, out_enc)
+    lines = [
+        "【聊天编码协议｜最高优先级，必须严格遵守】",
+        f"用户输入编码：{in_label}。",
+        f"你的输出编码：{out_label}。",
+    ]
+    if in_enc != "none":
+        lines.append(
+            "用户消息（包括历史对话、日记上下文和本轮输入）已经按上述输入编码发送。"
+            "请先在心里按该编码解码，再理解用户真正想表达的内容。"
+        )
+    else:
+        lines.append("用户消息使用普通 UTF-8 明文，不需要额外解码。")
+
+    if out_enc != "none":
+        if group:
+            lines.append(
+                "群聊回复必须继续只输出系统要求的 JSON；JSON 语法、字段名保持明文，"
+                "仅将每个 content 字段的字符串值按上述输出编码编码，不要编码整个 JSON。"
+            )
+        else:
+            lines.append(
+                "你的回复正文必须整体按上述输出编码输出。不要输出任何解释、前言、"
+                "角色名前缀、Markdown 代码块或反引号，只输出编码后的内容。"
+            )
+        lines.append(
+            "只输出合法编码文本；不要把编码结果再额外包一层引号、JSON 或代码围栏。"
+        )
+    else:
+        lines.append("请用普通 UTF-8 文本回复，不需要额外编码。")
+    return "\n".join(lines)
+
+
+def attach_encoding_prompt(system_prompt, input_encoding, output_encoding, group=False):
+    extra = build_encoding_protocol_prompt(input_encoding, output_encoding, group=group)
+    if not extra:
+        return system_prompt or ""
+    return ((system_prompt or "").strip() + "\n\n" + extra).strip()
+
+
+def get_chat_encodings(data):
+    """请求参数优先，其次读 settings.json；老配置默认无编码。"""
+    settings = read_json(DATA_DIR / "settings.json", {})
+    in_enc = normalize_encoding((data or {}).get("encoding_input") or settings.get("encoding_input", "none"))
+    out_enc = normalize_encoding((data or {}).get("encoding_output") or settings.get("encoding_output", "none"))
+    return in_enc, out_enc
+
+
+def get_encoding_retry_max(data=None):
+    """读取解码失败后的最高重连次数，限制在 0 ~ 10。"""
+    settings = read_json(DATA_DIR / "settings.json", {})
+    raw = (data or {}).get("encoding_retry_max")
+    if raw is None or raw == "":
+        raw = settings.get("encoding_retry_max", ENCODING_RETRY_DEFAULT)
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        n = ENCODING_RETRY_DEFAULT
+    return max(0, min(ENCODING_RETRY_LIMIT, n))
+
+
+def _extract_group_replies_with_encoding(text, output_encoding):
+    """解析群聊 JSON；兼容“整个 JSON 被编码”的模型输出。"""
+    out_enc = normalize_encoding(output_encoding)
+    try:
+        return _extract_json(text)
+    except Exception:
+        if out_enc == "none":
+            raise
+        decoded = decode_chat_text(text, out_enc)
+        try:
+            return _extract_json(decoded)
+        except Exception:
+            # 极少数模型会把 JSON 放在编码字符串里，再尝试直接 json.loads
+            try:
+                return json.loads(decoded)
+            except Exception:
+                raise
+
+
+def _decode_group_content(content, output_encoding):
+    """群聊只解码业务 content 字段，JSON 结构保持明文。"""
+    text = (content or "").strip()
+    if not text:
+        return text
+    if normalize_encoding(output_encoding) == "none":
+        return text
+    decoded, _err = _decode_ai_output_safe(text, output_encoding)
+    return decoded
+
+
+def _validate_group_replies_encoding(raw_replies, output_encoding):
+    """确认群聊 JSON 的每个 content 都能按输出编码解码。"""
+    if normalize_encoding(output_encoding) == "none":
+        return
+    if not isinstance(raw_replies, list):
+        raise ValueError("群聊回复不是 replies 数组")
+    for reply in raw_replies:
+        if not isinstance(reply, dict):
+            continue
+        content = (reply.get("content") or "").strip()
+        if content:
+            decoded, err = _decode_ai_output_safe(content, output_encoding)
+            if err:
+                raise ValueError(err)
+
+
+def _parse_group_replies_payload(raw_text, output_encoding):
+    parsed = _extract_group_replies_with_encoding(raw_text, output_encoding)
+    raw_replies = parsed.get("replies", [])
+    _validate_group_replies_encoding(raw_replies, output_encoding)
+    return raw_replies
+
+
+def _parse_group_mention_payload(raw_text, output_encoding):
+    parsed = _extract_group_replies_with_encoding(raw_text, output_encoding)
+    content = (parsed.get("content") or "").strip()
+    if content and normalize_encoding(output_encoding) != "none":
+        _decoded, err = _decode_ai_output_safe(content, output_encoding)
+        if err:
+            raise ValueError(err)
+    return parsed
+
+
+def _retry_encoded_json_response(raw_output, encoding, messages, system_prompt,
+                                 api_key, base_url, model, api_format,
+                                 input_encoding, max_retries, parse_fn):
+    """解码/解析失败时按配置次数重连，返回 (解析结果, 重连次数, 最后错误)。"""
+    out_enc = normalize_encoding(encoding)
+    if out_enc == "none" or max_retries <= 0:
+        return None, 0, None
+    last_raw = raw_output or ""
+    last_err = None
+    for attempt in range(1, max_retries + 1):
+        repaired_raw = _request_encoded_output_repair(
+            last_raw, out_enc, messages, system_prompt, api_key, base_url,
+            model, api_format, input_encoding=input_encoding,
+            group=True, attempt=attempt
+        )
+        if not repaired_raw:
+            continue
+        last_raw = repaired_raw
+        try:
+            return parse_fn(repaired_raw, out_enc), attempt, None
+        except Exception as exc:
+            last_err = exc
+    return None, max_retries, last_err
 
 
 def get_context_limit(kind):
@@ -574,11 +933,59 @@ def _upstream_error(resp):
     return f"HTTP {resp.status_code}: {(resp.text or '')[:200]}"
 
 
+def _request_encoded_output_repair(raw_output, encoding, messages, system_prompt,
+                                    api_key, base_url, model, api_format,
+                                    input_encoding="none", group=False, attempt=1):
+    """解码失败后重新请求 AI，让它用同一输出编码重答一次。"""
+    out_enc = normalize_encoding(encoding)
+    label = ENCODING_LABELS.get(out_enc, out_enc)
+    if out_enc == "none":
+        return ""
+
+    if group:
+        instruction = (
+            f"你上一条输出无法通过本机严格的 {label} 解码/JSON 解析校验。"
+            f"这是第 {attempt} 次重连。请重新输出刚才想表达的群聊回复，"
+            f"仍然只输出要求的 JSON；JSON 结构和字段名保持明文，"
+            f"只把每个 content 字符串值用合法的 {label} 编码。"
+            "不要解释、不要 Markdown、不要代码围栏。"
+        )
+    else:
+        instruction = (
+            f"你上一条输出无法通过本机严格的 {label} 解码校验。"
+            f"这是第 {attempt} 次重连。请重新输出刚才想表达的回复正文，"
+            f"并且只输出合法的 {label} 编码；不要解释、不要前言、"
+            "不要 Markdown、不要代码围栏。"
+        )
+
+    repair_user = encode_chat_text(instruction, input_encoding)
+    repair_messages = list(messages or [])
+    if (raw_output or "").strip():
+        repair_messages.append({"role": "assistant", "content": raw_output})
+    repair_messages.append({"role": "user", "content": repair_user})
+    repair_system = ((system_prompt or "").strip() + "\n\n"
+                     "【编码校验重连】上一轮输出编码损坏，必须重新生成合法编码后再返回。").strip()
+    try:
+        return _call_ai_nonstream(
+            api_key, base_url, model, repair_messages, 0.0,
+            api_format=api_format, system_prompt=repair_system
+        ) or ""
+    except Exception:
+        return ""
+
+
 def stream_ai_response(messages, api_key, base_url, model, system_prompt,
-                       temperature=0.9, api_format="openai"):
-    """调用AI API并流式返回，内部统一成 data: {"delta": ...} 的 SSE"""
+                       temperature=0.9, api_format="openai", decode_encoding="none",
+                       input_encoding="none", max_decode_retries=0, repair_group=False):
+    """调用 AI API 并流式返回，内部统一成 data: {"delta": ...} 的 SSE。
+
+    decode_encoding 非 none 时，先把上游增量暂存，等整段回复结束后统一按该编码
+    解码，再把明文作为 delta 下发给前端。这样不会把跨 chunk 的 Base64/32/85
+    字符从中间截断。
+    """
     fmt, url, headers, payload = _build_ai_request(
         api_format, api_key, base_url, model, system_prompt, messages, temperature, True)
+    enc = normalize_encoding(decode_encoding)
 
     resp = requests.post(url, headers=headers, json=payload, stream=True, timeout=(10, 120))
     if resp.status_code >= 400:
@@ -587,6 +994,8 @@ def stream_ai_response(messages, api_key, base_url, model, system_prompt,
         raise RuntimeError(msg)
 
     def generate():
+        raw_encoded = ""
+        done_sent = False
         try:
             # 不能用 decode_unicode=True：上游 SSE 常只给 text/event-stream 不带 charset，
             # requests 会按 ISO-8859-1 解码，中文全部变乱码。统一按 UTF-8 自己解。
@@ -598,15 +1007,50 @@ def stream_ai_response(messages, api_key, base_url, model, system_prompt,
                     continue
                 data_str = line[5:].strip()
                 if data_str == "[DONE]":
-                    yield "data: [DONE]\n\n"
+                    if enc == "none":
+                        yield "data: [DONE]\n\n"
+                        done_sent = True
                     break
                 try:
                     obj = json.loads(data_str)
                 except json.JSONDecodeError:
                     continue
                 delta = _stream_delta(fmt, obj)
-                if delta:
+                if not delta:
+                    continue
+                if enc == "none":
                     yield f"data: {json.dumps({'delta': delta}, ensure_ascii=False)}\n\n"
+                else:
+                    raw_encoded += delta
+
+            if enc != "none":
+                decoded, err = _decode_ai_output_safe(raw_encoded, enc)
+                retries_done = 0
+                last_raw = raw_encoded
+                max_retries = max(0, int(max_decode_retries or 0))
+                while err and retries_done < max_retries:
+                    retries_done += 1
+                    repaired_raw = _request_encoded_output_repair(
+                        last_raw, enc, messages, system_prompt, api_key,
+                        base_url, model, api_format, input_encoding=input_encoding,
+                        group=repair_group, attempt=retries_done
+                    )
+                    if not repaired_raw:
+                        break
+                    last_raw = repaired_raw
+                    decoded, err = _decode_ai_output_safe(repaired_raw, enc)
+
+                event = {"delta": decoded}
+                if err:
+                    event["decode_error"] = err
+                    event["decode_retries"] = retries_done
+                elif retries_done:
+                    event["decode_retries"] = retries_done
+                    event["decode_retry_success"] = True
+                if decoded:
+                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                if not done_sent:
+                    yield "data: [DONE]\n\n"
         except GeneratorExit:
             resp.close()
 
@@ -639,13 +1083,22 @@ def settings():
             "model": "deepseek-chat", "api_format": "openai", "chat_background": "",
             "ai_bubble_color": "#EDE4FF", "user_bubble_color": "#FFB6C1",
             "font_size": 15, "messages_per_page": 20,
-            "context_private": 500, "context_group": 500, "context_diary": 500
+            "context_private": 500, "context_group": 500, "context_diary": 500,
+            "encoding_input": "none", "encoding_output": "none",
+            "encoding_retry_max": ENCODING_RETRY_DEFAULT
         })
         # 补齐可能缺失的上下文配置（老配置文件）
         for kind, default in CONTEXT_DEFAULTS.items():
             s.setdefault(f"context_{kind}", default)
-        # 老配置文件没有接口格式，回填默认值
+        # 老配置文件没有接口格式 / 聊天编码，回填默认值
         s.setdefault("api_format", "openai")
+        s["encoding_input"] = normalize_encoding(s.get("encoding_input", "none"))
+        s["encoding_output"] = normalize_encoding(s.get("encoding_output", "none"))
+        try:
+            s["encoding_retry_max"] = max(0, min(ENCODING_RETRY_LIMIT,
+                int(s.get("encoding_retry_max", ENCODING_RETRY_DEFAULT))))
+        except (TypeError, ValueError):
+            s["encoding_retry_max"] = ENCODING_RETRY_DEFAULT
         # 脱敏 API key
         if s.get("api_key") and len(s["api_key"]) > 8:
             s["api_key_masked"] = s["api_key"][:4] + "****" + s["api_key"][-4:]
@@ -959,6 +1412,8 @@ def chat_private():
     base_url = data.get("base_url", "https://api.deepseek.com/v1")
     model = data.get("model", "deepseek-chat")
     api_format = data.get("api_format", "openai")
+    encoding_input, encoding_output = get_chat_encodings(data)
+    encoding_retry_max = get_encoding_retry_max(data)
 
     character = get_character(character_id)
     if not character:
@@ -979,6 +1434,8 @@ def chat_private():
 
     # 通用提示词 + 当前系统提示词（测试连接不经过这里）
     system_prompt = compose_system_prompt(system_prompt)
+    # 编码协议只附加在本聊天请求上；AI 需要知道输入/输出分别是什么编码
+    system_prompt = attach_encoding_prompt(system_prompt, encoding_input, encoding_output)
 
     temperature = data.get("temperature", character.get("temperature", 0.9))
 
@@ -989,6 +1446,9 @@ def chat_private():
     # 可见日记单独传递，不计入上下文条数，始终放在最前
     diary_ctx = data.get("diary_context") or []
     ai_messages = diary_ctx + messages
+    # 历史与日记在本地保存为明文；发给 AI 前按角色重新编码。
+    # user 使用输入编码，assistant 使用输出编码，保证模型看到的会话协议一致。
+    ai_messages = prepare_messages_for_ai(ai_messages, encoding_input, encoding_output)
 
     # 保存用户消息到历史（图片以 data URL 内联进 txt，可还原）
     if messages and messages[-1]["role"] == "user":
@@ -1002,7 +1462,9 @@ def chat_private():
         full_response = ""
         try:
             gen = stream_ai_response(ai_messages, api_key, base_url, model, system_prompt,
-                                     temperature, api_format)
+                                     temperature, api_format, decode_encoding=encoding_output,
+                                     input_encoding=encoding_input,
+                                     max_decode_retries=encoding_retry_max)
             for chunk in gen:
                 if chunk.startswith("data: ") and "[DONE]" not in chunk:
                     try:
@@ -1106,6 +1568,8 @@ def chat_group():
     base_url = data.get("base_url", "https://api.deepseek.com/v1")
     model = data.get("model", "deepseek-chat")
     api_format = data.get("api_format", "openai")
+    encoding_input, encoding_output = get_chat_encodings(data)
+    encoding_retry_max = get_encoding_retry_max(data)
     history = data.get("chat_history", [])
     images = data.get("images", []) or []
 
@@ -1148,8 +1612,10 @@ def chat_group():
     if not already_has_message:
         history_text += f"我：{message}\n"
 
-    # 群聊没有单独的系统提示词，只有通用提示词
+    # 群聊没有单独的系统提示词，只有通用提示词 + 编码协议
     system_prompt = compose_system_prompt("")
+    system_prompt = attach_encoding_prompt(system_prompt, encoding_input,
+                                            encoding_output, group=True)
 
     # 构建一次性 prompt（模板见文件开头 GROUP_PROMPT）
     json_shape = '{"replies": [' + ",".join(
@@ -1169,23 +1635,38 @@ def chat_group():
     def generate():
         all_replies = []
         reply_seq = 0  # 每条回复(含@二次回复)的唯一递增序号, 供前端分气泡/分条
+        full = ""
+        group_ai_messages = []
+        decode_retries = 0
         try:
-            # 第1步：调用AI（非流式，一次性拿JSON）；带图片时用多模态 content
+            # 第1步：调用AI（非流式，一次性拿JSON）；带图片时用多模态 content。
+            # 群聊的整段用户 prompt 按输入编码发送；模型在系统提示词里知道如何解码。
+            encoded_prompt = encode_chat_text(prompt, encoding_input)
             if images:
-                msg_content = [{"type": "text", "text": prompt}]
+                msg_content = [{"type": "text", "text": encoded_prompt}]
                 for u in images:
                     msg_content.append({"type": "image_url", "image_url": {"url": u}})
             else:
-                msg_content = prompt
+                msg_content = encoded_prompt
+            group_ai_messages = [{"role": "user", "content": msg_content}]
             full = _call_ai_nonstream(api_key, base_url, model,
-                [{"role": "user", "content": msg_content}], 0.9,
+                group_ai_messages, 0.9,
                 api_format=api_format, system_prompt=system_prompt)
-            parsed = _extract_json(full)
-            raw_replies = parsed.get("replies", [])
+            raw_replies = _parse_group_replies_payload(full, encoding_output)
         except Exception as e:
-            yield f"data: {json.dumps({'error': f'AI回复解析失败: {e}'}, ensure_ascii=False)}\n\n"
-            yield "data: [DONE]\n\n"
-            return
+            raw_replies, decode_retries, retry_err = _retry_encoded_json_response(
+                full, encoding_output, group_ai_messages, system_prompt,
+                api_key, base_url, model, api_format, encoding_input,
+                encoding_retry_max, _parse_group_replies_payload
+            )
+            if raw_replies is None:
+                detail = retry_err or e
+                yield f"data: {json.dumps({'error': f'AI回复解析失败: {detail}', 'decode_retries': decode_retries}, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
+        if decode_retries:
+            yield f"data: {json.dumps({'encoding_retry_success': True, 'decode_retries': decode_retries}, ensure_ascii=False)}\n\n"
 
         # 第2步：随机打乱顺序
         random.shuffle(raw_replies)
@@ -1193,7 +1674,7 @@ def chat_group():
         # 第3步：逐条推送（带延时，模拟逐人回复）
         for r in raw_replies:
             char = get_character(r.get("id", ""))
-            content = (r.get("content") or "").strip()
+            content = _decode_group_content(r.get("content") or "", encoding_output).strip()
             if not char or not content:
                 continue
 
@@ -1245,16 +1726,31 @@ def chat_group():
                     target_name=name,
                 )
                 try:
+                    at_prompt = encode_chat_text(at_prompt, encoding_input)
+                    at_messages = [{"role": "user", "content": at_prompt}]
+                    at_retries = 0
                     at_full = _call_ai_nonstream(api_key, base_url, model,
-                        [{"role": "user", "content": at_prompt}], 0.9,
+                        at_messages, 0.9,
                         api_format=api_format, system_prompt=system_prompt)
-                    at_json = _extract_json(at_full)
-                    at_content = (at_json.get("content") or "").strip()
+                    try:
+                        at_json = _parse_group_mention_payload(at_full, encoding_output)
+                    except Exception:
+                        at_json, at_retries, _at_err = _retry_encoded_json_response(
+                            at_full, encoding_output, at_messages, system_prompt,
+                            api_key, base_url, model, api_format, encoding_input,
+                            encoding_retry_max, _parse_group_mention_payload
+                        )
+                        if at_json is None:
+                            raise
+                    at_content = _decode_group_content(
+                        at_json.get("content") or "", encoding_output).strip()
                     if at_content:
+                        if at_retries:
+                            yield f"data: {json.dumps({'encoding_retry_success': True, 'decode_retries': at_retries}, ensure_ascii=False)}\n\n"
                         time.sleep(random.uniform(1.0, 2.5))
                         reply_seq += 1
                         yield f"data: {json.dumps({'reply_index': reply_seq, 'character_id': cid, 'character_name': name, 'delta': at_content}, ensure_ascii=False)}\n\n"
-                        yield f"data: {json.dumps({'reply_index': reply_seq, 'character_id': cid, 'done': True}, ensure_ascii=False)}\n\n"
+                        yield f"data: {json.dumps({'reply_index': reply_seq, 'character_id': cid, 'character_name': name, 'done': True}, ensure_ascii=False)}\n\n"
                         append_to_history(chat_id, at_content, name)
                         new_reply = {"id": cid, "name": name, "content": at_content}
                         at_replies.append(new_reply)
@@ -1723,7 +2219,9 @@ def reset_all():
         "model": "deepseek-chat", "api_format": "openai", "chat_background": "",
         "ai_bubble_color": "#EDE4FF", "user_bubble_color": "#FFB6C1",
         "font_size": 15, "messages_per_page": 20,
-        "context_private": 500, "context_group": 500, "context_diary": 500
+        "context_private": 500, "context_group": 500, "context_diary": 500,
+        "encoding_input": "none", "encoding_output": "none",
+        "encoding_retry_max": ENCODING_RETRY_DEFAULT
     })
 
     # Reset common prompt

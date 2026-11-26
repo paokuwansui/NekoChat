@@ -11,7 +11,8 @@ const AppState = {
     ai_bubble_color: '#EDE4FF', user_bubble_color: '#FFB6C1',
     font_size: 15, messages_per_page: 20, bg_opacity: 0.35,
     bubble_opacity: 1, diary_base: 40, diary_random: 20,
-    context_private: 500, context_group: 500, context_diary: 500
+    context_private: 500, context_group: 500, context_diary: 500,
+    encoding_input: 'none', encoding_output: 'none', encoding_retry_max: 2
   },
   characters: [],
   groups: [],

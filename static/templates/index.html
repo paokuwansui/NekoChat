@@ -313,6 +313,44 @@
       <button id="btn-add-story" class="btn-sm">➕ 新建故事</button>
     </div>
 
+    <!-- Section: Chat Encoding -->
+    <div class="settings-section">
+      <h4>🔐 聊天编码</h4>
+      <div class="form-group">
+        <label>AI 输入编码（用户消息 → AI）</label>
+        <select id="set-encoding-input">
+          <option value="none">无编码（普通文本）</option>
+          <option value="base32">Base32</option>
+          <option value="base64">Base64</option>
+          <option value="base85">Base85</option>
+          <option value="url">URL 编码</option>
+          <option value="unicode">Unicode 转义</option>
+          <option value="double_url">双层 URL 编码</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>AI 输出编码（AI → Python 解码）</label>
+        <select id="set-encoding-output">
+          <option value="none">无编码（普通文本）</option>
+          <option value="base32">Base32</option>
+          <option value="base64">Base64</option>
+          <option value="base85">Base85</option>
+          <option value="url">URL 编码</option>
+          <option value="unicode">Unicode 转义</option>
+          <option value="double_url">双层 URL 编码</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>回复解码失败最高重连次数</label>
+        <input type="number" id="set-encoding-retry-max" min="0" max="10" step="1" value="2">
+        <div class="form-hint">0 = 不重连；范围 0 ~ 10。解码失败时会自动重新请求 AI 输出合法编码。</div>
+      </div>
+      <p style="font-size:11px;color:var(--text-secondary);">
+        开启后，Python 会在发送前按输入编码处理消息，并把编码协议写进系统提示词；
+        AI 回复由 Python 解码后再显示到页面，聊天记录仍保存明文。
+      </p>
+    </div>
+
     <!-- Section: Common Prompt -->
     <div class="settings-section">
       <h4>🧩 通用提示词</h4>

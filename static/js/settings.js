@@ -146,6 +146,11 @@ function loadSettingsForm() {
   document.getElementById('set-ctx-diary').value = s.context_diary ?? 500;
   document.getElementById('ctx-diary-val').textContent = s.context_diary ?? 500;
 
+  // Chat encoding
+  document.getElementById('set-encoding-input').value = s.encoding_input || 'none';
+  document.getElementById('set-encoding-output').value = s.encoding_output || 'none';
+  document.getElementById('set-encoding-retry-max').value = s.encoding_retry_max ?? 2;
+
   // User profile
   document.getElementById('set-my-name').value = AppState.user.name || '我';
 
@@ -375,7 +380,10 @@ async function saveSettings() {
     diary_random: parseInt(document.getElementById('set-diary-random').value) || 20,
     context_private: parseInt(document.getElementById('set-ctx-private').value),
     context_group: parseInt(document.getElementById('set-ctx-group').value),
-    context_diary: parseInt(document.getElementById('set-ctx-diary').value)
+    context_diary: parseInt(document.getElementById('set-ctx-diary').value),
+    encoding_input: document.getElementById('set-encoding-input').value,
+    encoding_output: document.getElementById('set-encoding-output').value,
+    encoding_retry_max: Math.max(0, Math.min(10, parseInt(document.getElementById('set-encoding-retry-max').value, 10) || 0))
   };
 
   Object.assign(AppState.settings, data);

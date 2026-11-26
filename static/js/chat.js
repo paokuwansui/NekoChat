@@ -234,6 +234,9 @@ async function sendPrivateMessage(message) {
         base_url: AppState.settings.base_url,
         model: AppState.settings.model,
         api_format: AppState.settings.api_format || 'openai',
+        encoding_input: AppState.settings.encoding_input || 'none',
+        encoding_output: AppState.settings.encoding_output || 'none',
+        encoding_retry_max: AppState.settings.encoding_retry_max ?? 2,
         story_background: meta.background,
         narrative_style: meta.style,
         title: meta.title,
@@ -251,6 +254,9 @@ async function sendPrivateMessage(message) {
     const decoder = new TextDecoder();
     let buffer = '';
     let fullResponse = '';
+    let decodeError = '';
+    let decodeRetries = 0;
+    let retrySuccess = false;
 
     while (true) {
       const { done, value } = await reader.read();
@@ -273,6 +279,9 @@ async function sendPrivateMessage(message) {
               try { reader.cancel().catch(() => {}); } catch (e) {}
               return;
             }
+            if (data.decode_error) decodeError = data.decode_error;
+            if (data.decode_retries != null) decodeRetries = data.decode_retries;
+            if (data.decode_retry_success) retrySuccess = true;
             if (data.delta) {
               fullResponse += data.delta;
               streamContent.textContent = fullResponse;
@@ -281,6 +290,12 @@ async function sendPrivateMessage(message) {
           } catch (e) { /* skip partial chunks */ }
         }
       }
+    }
+
+    if (decodeError) {
+      showToast(`回复解码失败，已自动重连 ${decodeRetries} 次仍失败`, 'error');
+    } else if (retrySuccess) {
+      showToast(`回复解码失败，自动重连 ${decodeRetries} 次后成功 ♻️`);
     }
 
     // Update time
@@ -356,7 +371,10 @@ async function sendGroupMessage(message) {
         api_key: AppState.settings.api_key,
         base_url: AppState.settings.base_url,
         model: AppState.settings.model,
-        api_format: AppState.settings.api_format || 'openai'
+        api_format: AppState.settings.api_format || 'openai',
+        encoding_input: AppState.settings.encoding_input || 'none',
+        encoding_output: AppState.settings.encoding_output || 'none',
+        encoding_retry_max: AppState.settings.encoding_retry_max ?? 2
       })
     });
 
@@ -386,9 +404,14 @@ async function sendGroupMessage(message) {
           if (dataStr.trim() === '[DONE]') continue;
           try {
             const data = JSON.parse(dataStr);
+            if (data.encoding_retry_success) {
+              showToast(`回复解码失败，自动重连 ${data.decode_retries || 0} 次后成功 ♻️`);
+              continue;
+            }
             if (data.error) {
               const char = AppState.characters.find(c => c.id === data.character_id);
-              addMessageToDom('assistant', `[${char?.name || 'AI'}] 错误: ${data.error}`, char?.name, false);
+              const retryInfo = data.decode_retries ? `（已自动重连 ${data.decode_retries} 次）` : '';
+              addMessageToDom('assistant', `[${char?.name || 'AI'}] 错误: ${data.error}${retryInfo}`, char?.name, false);
               continue;
             }
             if (data.delta && data.character_id) {
@@ -524,6 +547,9 @@ ${charDescriptions}
         api_key: AppState.settings.api_key,
         base_url: AppState.settings.base_url, model: AppState.settings.model,
         api_format: AppState.settings.api_format || 'openai',
+        encoding_input: AppState.settings.encoding_input || 'none',
+        encoding_output: AppState.settings.encoding_output || 'none',
+        encoding_retry_max: AppState.settings.encoding_retry_max ?? 2,
         temperature: 0.9,
         story_background: bg, narrative_style: style,
         title: meta.title || '', chat_background: meta.chatBg || '',
@@ -541,7 +567,7 @@ ${charDescriptions}
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
-    let buffer = '', fullResponse = '', streamError = '';
+    let buffer = '', fullResponse = '', streamError = '', decodeRetries = 0, retrySuccess = false;
 
     while (true) {
       const { done, value } = await reader.read();
@@ -554,6 +580,8 @@ ${charDescriptions}
           try {
             const d = JSON.parse(line.slice(6));
             if (d.error) { streamError = String(d.error); break; }
+            if (d.decode_retries != null) decodeRetries = d.decode_retries;
+            if (d.decode_retry_success) retrySuccess = true;
             if (d.delta) { fullResponse += d.delta; storyContent.textContent = fullResponse; scrollToBottom(); }
           } catch (e) {}
         }
@@ -569,6 +597,10 @@ ${charDescriptions}
       row.querySelector('.msg-time').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
       refreshChatList();
       return;
+    }
+
+    if (retrySuccess) {
+      showToast(`回复解码失败，自动重连 ${decodeRetries} 次后成功 ♻️`);
     }
 
     const now = new Date();
