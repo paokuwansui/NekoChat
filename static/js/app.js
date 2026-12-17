@@ -12,7 +12,10 @@ const AppState = {
     font_size: 15, messages_per_page: 20, bg_opacity: 0.35,
     bubble_opacity: 1, diary_base: 40, diary_random: 20,
     context_private: 500, context_group: 500, context_diary: 500,
-    encoding_input: 'none', encoding_output: 'none', encoding_retry_max: 2
+    encoding_input: 'none', encoding_output: 'none', encoding_retry_max: 2,
+    tts_enabled: true, tts_auto_read: false, tts_voice_id: 'stella',
+    tts_model: '', tts_base_url: 'https://api.deepseek.com', tts_api_key: '',
+    tts_filter_markdown: true
   },
   characters: [],
   groups: [],
@@ -72,6 +75,7 @@ function applySettings() {
   document.documentElement.style.setProperty('--font-size-base', s.font_size + 'px');
   document.documentElement.style.setProperty('--bg-opacity', (s.bg_opacity ?? 0.35));
   document.documentElement.style.setProperty('--bubble-opacity', (s.bubble_opacity ?? 1));
+  document.body.classList.toggle('tts-disabled', s.tts_enabled === false);
 
   const chatArea = document.getElementById('chat-area');
   // Per-character or story background overrides global
@@ -268,6 +272,7 @@ async function startPrivateChat(charId) {
 
 // ── Switch Chat ─────────────────────────────────
 async function switchToChat(chatId, type, mode, target) {
+  if (typeof NekoTTS !== 'undefined') NekoTTS.stop();
   AppState.activeChat = {
     chat_id: chatId, type, mode, target,
     messages: [], offset: 0, hasMore: false,
@@ -379,6 +384,7 @@ async function loadMessages(offset) {
 
 // ── Render Messages ─────────────────────────────
 function renderMessages() {
+  if (typeof NekoTTS !== 'undefined') NekoTTS.stop();
   const container = document.getElementById('messages-list');
   const ac = AppState.activeChat;
 
@@ -410,13 +416,17 @@ function renderMessages() {
       }
     }
     const msgImgs = (msg.images || []).map(u => `<img src="${u}" class="bubble-img">`).join('');
+    const ttsBtn = isUser ? '' : ttsButtonHtml();
     return `
       <div class="message-row ${isUser ? 'user' : ''}">
         ${avatarHtml}
         <div class="msg-body">
           ${senderHtml}
           <div class="msg-bubble ${bubbleClass}">${escapeHtml(msg.content)}${msgImgs}</div>
-          <div class="msg-time">${msg.timestamp || ''}</div>
+          <div class="msg-footer">
+            <span class="msg-time">${msg.timestamp || ''}</span>
+            ${ttsBtn}
+          </div>
         </div>
       </div>
     `;
@@ -429,6 +439,10 @@ function escapeHtml(text) {
   const div = document.createElement('div');
   div.textContent = text;
   return div.innerHTML;
+}
+
+function ttsButtonHtml() {
+  return '<button type="button" class="tts-btn" title="朗读这条消息" aria-label="朗读这条消息">🔊</button>';
 }
 
 function scrollToBottom() {
@@ -463,6 +477,7 @@ function addMessageToDom(role, content, charName, isStory, images = []) {
 
   const now = new Date();
   const time = `${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}:${String(now.getSeconds()).padStart(2,'0')}`;
+  const ttsBtn = isUser ? '' : ttsButtonHtml();
 
   const row = document.createElement('div');
   row.className = `message-row ${isUser ? 'user' : ''}`;
@@ -474,7 +489,10 @@ function addMessageToDom(role, content, charName, isStory, images = []) {
     <div class="msg-body">
       ${senderHtml}
       <div class="msg-bubble ${bubbleClass}">${escapeHtml(content)}${imgHtml}</div>
-      <div class="msg-time">${time}</div>
+      <div class="msg-footer">
+        <span class="msg-time">${time}</span>
+        ${ttsBtn}
+      </div>
     </div>
   `;
   container.appendChild(row);
@@ -512,7 +530,10 @@ function createStreamingBubble(charName, charId) {
     <div class="msg-body">
       ${senderHtml}
       <div class="msg-bubble ${bubbleClass}" id="stream-content-${uid}"></div>
-      <div class="msg-time"></div>
+      <div class="msg-footer">
+        <span class="msg-time"></span>
+        ${ttsButtonHtml()}
+      </div>
     </div>
   `;
   container.appendChild(row);

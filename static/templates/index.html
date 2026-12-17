@@ -172,6 +172,56 @@
       <span id="test-result" class="test-result"></span>
     </div>
 
+    <!-- Section: TTS (语音朗读) -->
+    <div class="settings-section">
+      <h4>🔊 语音朗读（TTS）</h4>
+      <div class="form-group">
+        <label class="checkbox-label">
+          <input type="checkbox" id="set-tts-enabled" checked>
+          <span>启用消息朗读按钮</span>
+        </label>
+      </div>
+      <div class="form-group">
+        <label class="checkbox-label">
+          <input type="checkbox" id="set-tts-auto-read">
+          <span>AI 回复完成后自动朗读</span>
+        </label>
+        <div class="form-hint">开启后，私聊 / 故事回复完成会自动播放；群聊自动朗读最后一条回复。</div>
+      </div>
+      <div class="form-group">
+        <label>默认音色</label>
+        <select id="set-tts-voice">
+          <option value="stella">女声 · Stella（默认）</option>
+          <option value="tide">男声 · Tide</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>语音模型（可选）</label>
+        <input type="text" id="set-tts-model" placeholder="留空即可，DeepSeek 官方 TTS 无需填写">
+        <div class="form-hint">只有兼容接口需要 model 参数时才填写，会原样透传给上游。</div>
+      </div>
+      <div class="form-group">
+        <label>语音 Base URL</label>
+        <input type="text" id="set-tts-base-url" placeholder="https://api.deepseek.com">
+        <div class="form-hint">填 https://api.deepseek.com 或到 /v1 均可，会自动拼接 /v1/tools/tts；留空沿用聊天 Base URL。</div>
+      </div>
+      <div class="form-group">
+        <label>语音 API Key（可选）</label>
+        <div class="input-with-toggle">
+          <input type="password" id="set-tts-api-key" placeholder="留空则沿用上方聊天 API Key">
+          <button type="button" class="toggle-vis" data-target="set-tts-api-key">👁️</button>
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="checkbox-label">
+          <input type="checkbox" id="set-tts-filter-markdown" checked>
+          <span>朗读前过滤 Markdown 符号</span>
+        </label>
+      </div>
+      <button type="button" id="btn-test-tts" class="btn-sm">🧪 测试朗读</button>
+      <span id="tts-test-result" class="test-result"></span>
+    </div>
+
     <!-- Section: Appearance -->
     <div class="settings-section">
       <h4>🎨 外观</h4>
@@ -712,6 +762,7 @@
 <div id="toast" class="toast hidden"></div>
 
 <script src="/static/js/app.js"></script>
+<script src="/static/js/tts.js"></script>
 <script src="/static/js/chatlist.js"></script>
 <script src="/static/js/chat.js"></script>
 <script src="/static/js/contacts.js"></script>

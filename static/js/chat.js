@@ -311,6 +311,11 @@ async function sendPrivateMessage(message) {
       streamContent.innerHTML = '<span style="color:var(--text-secondary)">(空回复)</span>';
     }
 
+    // 自动朗读（设置中开启时才生效）
+    if (fullResponse && typeof NekoTTS !== 'undefined') {
+      NekoTTS.autoSpeak(fullResponse, streamRow.querySelector('.tts-btn'));
+    }
+
     // Refresh chat list
     refreshChatList();
 
@@ -455,6 +460,16 @@ async function sendGroupMessage(message) {
       });
     });
 
+    // 自动朗读：群聊可能一次返回多条，这里朗读最后一条回复
+    if (replyOrder.length && typeof NekoTTS !== 'undefined') {
+      const lastRid = replyOrder[replyOrder.length - 1];
+      const lastReply = responses[lastRid];
+      const lastRow = streamingRows[lastRid] && streamingRows[lastRid].row;
+      if (lastReply && lastReply.text) {
+        NekoTTS.autoSpeak(lastReply.text, lastRow ? lastRow.querySelector('.tts-btn') : null);
+      }
+    }
+
     // Auto diary check (delayed to let SSE stream cleanup)
     if (typeof checkDiaryAutoGenerate === 'function') {
       setTimeout(() => checkDiaryAutoGenerate(ac.chat_id, ac.messages), 100);
@@ -525,7 +540,10 @@ ${charDescriptions}
   bodyDiv.innerHTML = `
     <div class="msg-sender">${namesStr}</div>
     <div class="msg-bubble bubble-story" id="${storyId}"></div>
-    <div class="msg-time"></div>
+    <div class="msg-footer">
+      <span class="msg-time"></span>
+      ${ttsButtonHtml()}
+    </div>
   `;
   
   row.appendChild(avatarDiv);
@@ -613,6 +631,11 @@ ${charDescriptions}
       content: fullResponse || '(空回复)',
       character_name: namesStr
     });
+
+    // 自动朗读（设置中开启时才生效）
+    if (fullResponse && typeof NekoTTS !== 'undefined') {
+      NekoTTS.autoSpeak(fullResponse, row.querySelector('.tts-btn'));
+    }
 
     // Auto diary check (delayed to let SSE stream cleanup)
     if (typeof checkDiaryAutoGenerate === 'function') {

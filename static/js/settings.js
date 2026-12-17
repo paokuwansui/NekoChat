@@ -151,6 +151,15 @@ function loadSettingsForm() {
   document.getElementById('set-encoding-output').value = s.encoding_output || 'none';
   document.getElementById('set-encoding-retry-max').value = s.encoding_retry_max ?? 2;
 
+  // TTS voice reading
+  document.getElementById('set-tts-enabled').checked = s.tts_enabled !== false;
+  document.getElementById('set-tts-auto-read').checked = !!s.tts_auto_read;
+  document.getElementById('set-tts-voice').value = s.tts_voice_id || 'stella';
+  document.getElementById('set-tts-model').value = s.tts_model || '';
+  document.getElementById('set-tts-base-url').value = s.tts_base_url || '';
+  document.getElementById('set-tts-api-key').value = s.tts_api_key || '';
+  document.getElementById('set-tts-filter-markdown').checked = s.tts_filter_markdown !== false;
+
   // User profile
   document.getElementById('set-my-name').value = AppState.user.name || '我';
 
@@ -214,6 +223,13 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   });
 
+  // TTS enabled live toggle（立即隐藏/显示消息上的朗读按钮）
+  const ttsEnabledEl = document.getElementById('set-tts-enabled');
+  if (ttsEnabledEl) ttsEnabledEl.addEventListener('change', () => {
+    AppState.settings.tts_enabled = ttsEnabledEl.checked;
+    applySettings();
+  });
+
   // Password toggle
   document.querySelectorAll('.toggle-vis').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -251,6 +267,33 @@ document.addEventListener('DOMContentLoaded', () => {
       result.style.color = data.status === 'ok' ? 'var(--success)' : 'var(--error)';
     } catch (err) {
       result.textContent = '❌ 请求失败: ' + err.message;
+      result.style.color = 'var(--error)';
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // Test TTS
+  document.getElementById('btn-test-tts')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const result = document.getElementById('tts-test-result');
+    btn.disabled = true;
+    result.textContent = '正在合成测试语音...';
+    result.style.color = 'var(--text-secondary)';
+    try {
+      await NekoTTS.preview('你好呀，我是 NekoChat 的语音朗读测试。', {
+        tts_voice_id: document.getElementById('set-tts-voice').value || 'stella',
+        tts_model: document.getElementById('set-tts-model').value.trim(),
+        tts_base_url: document.getElementById('set-tts-base-url').value.trim(),
+        tts_api_key: document.getElementById('set-tts-api-key').value.trim(),
+        tts_filter_markdown: document.getElementById('set-tts-filter-markdown').checked,
+        api_key: document.getElementById('set-api-key').value,
+        base_url: document.getElementById('set-base-url').value.trim()
+      });
+      result.textContent = '✅ 合成成功，正在播放...';
+      result.style.color = 'var(--success)';
+    } catch (err) {
+      result.textContent = '❌ ' + (err.message || err);
       result.style.color = 'var(--error)';
     } finally {
       btn.disabled = false;
@@ -383,7 +426,14 @@ async function saveSettings() {
     context_diary: parseInt(document.getElementById('set-ctx-diary').value),
     encoding_input: document.getElementById('set-encoding-input').value,
     encoding_output: document.getElementById('set-encoding-output').value,
-    encoding_retry_max: Math.max(0, Math.min(10, parseInt(document.getElementById('set-encoding-retry-max').value, 10) || 0))
+    encoding_retry_max: Math.max(0, Math.min(10, parseInt(document.getElementById('set-encoding-retry-max').value, 10) || 0)),
+    tts_enabled: document.getElementById('set-tts-enabled').checked,
+    tts_auto_read: document.getElementById('set-tts-auto-read').checked,
+    tts_voice_id: document.getElementById('set-tts-voice').value || 'stella',
+    tts_model: document.getElementById('set-tts-model').value.trim(),
+    tts_base_url: document.getElementById('set-tts-base-url').value.trim(),
+    tts_api_key: document.getElementById('set-tts-api-key').value.trim(),
+    tts_filter_markdown: document.getElementById('set-tts-filter-markdown').checked
   };
 
   Object.assign(AppState.settings, data);

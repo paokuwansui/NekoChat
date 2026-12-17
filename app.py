@@ -3,6 +3,7 @@
 
 import base64
 import binascii
+import io
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import random
 import time
 import threading
 import uuid
+import wave
 from datetime import datetime
 from pathlib import Path
 from string import Template
@@ -161,6 +163,19 @@ CONTEXT_MAX = 2000
 # gemini: Google Gemini 原生格式
 AI_FORMATS = ("openai", "anthropic", "gemini")
 AI_MAX_TOKENS = 4096
+
+# ─── 语音朗读（TTS）默认配置 ────────────────────────────────────
+# 音色默认使用女声 stella；tide 为男声。
+# tts_api_key 为空时沿用聊天 API Key；tts_base_url 为空时沿用聊天 Base URL。
+TTS_DEFAULTS = {
+    "tts_enabled": True,
+    "tts_auto_read": False,
+    "tts_voice_id": "stella",
+    "tts_model": "",
+    "tts_base_url": "https://api.deepseek.com",
+    "tts_api_key": "",
+    "tts_filter_markdown": True,
+}
 
 # ─── 聊天编码 ────────────────────────────────────────────────────
 # 输入 / 输出可分别选择。none 表示普通 UTF-8 文本；其余编码只在
@@ -1090,6 +1105,12 @@ def settings():
         # 补齐可能缺失的上下文配置（老配置文件）
         for kind, default in CONTEXT_DEFAULTS.items():
             s.setdefault(f"context_{kind}", default)
+        # 补齐语音朗读配置（老配置文件）
+        for key, default in TTS_DEFAULTS.items():
+            s.setdefault(key, default)
+        s["tts_enabled"] = bool(s.get("tts_enabled", True))
+        s["tts_auto_read"] = bool(s.get("tts_auto_read", False))
+        s["tts_filter_markdown"] = bool(s.get("tts_filter_markdown", True))
         # 老配置文件没有接口格式 / 聊天编码，回填默认值
         s.setdefault("api_format", "openai")
         s["encoding_input"] = normalize_encoding(s.get("encoding_input", "none"))
@@ -1104,6 +1125,10 @@ def settings():
             s["api_key_masked"] = s["api_key"][:4] + "****" + s["api_key"][-4:]
         else:
             s["api_key_masked"] = s.get("api_key", "")
+        if s.get("tts_api_key") and len(s["tts_api_key"]) > 8:
+            s["tts_api_key_masked"] = s["tts_api_key"][:4] + "****" + s["tts_api_key"][-4:]
+        else:
+            s["tts_api_key_masked"] = s.get("tts_api_key", "")
         return jsonify(s)
     else:
         data = request.get_json(force=True)
@@ -1113,6 +1138,161 @@ def settings():
         existing.update(data)
         write_json(DATA_DIR / "settings.json", existing)
         return jsonify({"status": "ok"})
+
+
+# ─── TTS（语音朗读） ────────────────────────────────────────────
+
+def _build_tts_url(base_url):
+    """把用户填写的 Base URL 归一化为 DeepSeek TTS 端点。
+
+    支持以下写法：
+      - https://api.deepseek.com                -> https://api.deepseek.com/v1/tools/tts
+      - https://api.deepseek.com/v1             -> https://api.deepseek.com/v1/tools/tts
+      - https://.../v1/tools/tts                -> 原样使用
+      - https://.../audio/speech                -> 原样使用（兼容完整端点）
+    """
+    b = (base_url or "").strip().rstrip("/")
+    if not b:
+        b = "https://api.deepseek.com"
+    if b.endswith("/tools/tts") or b.endswith("/audio/speech"):
+        return b
+    if b.endswith("/v1"):
+        return b + "/tools/tts"
+    return b + "/v1/tools/tts"
+
+
+def _tts_config_from_request(data):
+    """合并请求覆盖项和 settings.json 中的 TTS 配置。"""
+    saved = read_json(DATA_DIR / "settings.json", {}) or {}
+    data = data if isinstance(data, dict) else {}
+
+    def pick(key, default=None):
+        if key in data:
+            return data.get(key)
+        return saved.get(key, default)
+
+    # 支持直接传 voice_id（测试朗读 / 调用方覆盖），否则读设置里的默认音色
+    voice_src = data.get("voice_id") if "voice_id" in data else pick("tts_voice_id", "stella")
+    voice_id = str(voice_src or "stella").strip() or "stella"
+    model = str(pick("tts_model", "") or "").strip()
+
+    base_url = str(pick("tts_base_url", "") or "").strip()
+    if not base_url:
+        # 留空时沿用聊天 Base URL；测试时前端也可直接传 chat_base_url
+        base_url = str(data.get("chat_base_url") or saved.get("base_url") or
+                       "https://api.deepseek.com").strip()
+
+    tts_api_key = str(pick("tts_api_key", "") or "").strip()
+    fallback_key = str(data.get("api_key") or saved.get("api_key") or "").strip()
+    api_key = tts_api_key or fallback_key
+
+    if "filter_markdown" in data:
+        filter_markdown = data.get("filter_markdown")
+    else:
+        filter_markdown = pick("tts_filter_markdown", True)
+    if isinstance(filter_markdown, str):
+        filter_markdown = filter_markdown.strip().lower() not in ("0", "false", "no", "off", "")
+    else:
+        filter_markdown = bool(filter_markdown)
+
+    fmt = str(data.get("format") or "wav").strip().lower()
+    if fmt not in ("wav", "pcm"):
+        fmt = "wav"
+
+    return {
+        "voice_id": voice_id,
+        "model": model,
+        "base_url": base_url,
+        "api_key": api_key,
+        "filter_markdown": filter_markdown,
+        "format": fmt,
+    }
+
+
+def _pcm_to_wav(pcm_bytes, sample_rate=24000):
+    """把 DeepSeek TTS 的 16-bit mono 24kHz PCM 包成浏览器可播放的 WAV。"""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+@app.route("/api/tts", methods=["POST"])
+def tts():
+    """代理调用 DeepSeek TTS，返回浏览器可直接播放的音频。
+
+    正常朗读只需传 {"text": "..."}，其余配置从 settings.json 读取；
+    设置面板的“测试朗读”可以额外传 tts_voice_id / tts_model / tts_base_url /
+    tts_api_key / tts_filter_markdown / api_key / chat_base_url 覆盖当前值。
+    """
+    data = request.get_json(silent=True) or {}
+    text = str(data.get("text") or "").strip()
+    if not text:
+        return jsonify({"error": "没有可朗读的文字"}), 400
+    if len(text.encode("utf-8")) > 64 * 1024:
+        return jsonify({"error": "文字过长：单次 TTS 请求体不能超过 64 KiB"}), 400
+
+    cfg = _tts_config_from_request(data)
+    if not cfg["api_key"]:
+        return jsonify({"error": "还没有配置语音 API Key（可在设置中填写，或沿用聊天 API Key）"}), 400
+
+    payload = {
+        "text": text,
+        "voice_id": cfg["voice_id"],
+        "format": cfg["format"],
+        "filter_markdown": cfg["filter_markdown"],
+    }
+    # DeepSeek 官方 TTS 不需要 model 参数；仅当用户显式填写时才透传，
+    # 方便兼容需要 model 字段的中转/自定义 TTS 服务。
+    if cfg["model"]:
+        payload["model"] = cfg["model"]
+
+    url = _build_tts_url(cfg["base_url"])
+    headers = {
+        "Authorization": f"Bearer {cfg['api_key']}",
+        "Content-Type": "application/json",
+    }
+    try:
+        upstream = requests.post(url, headers=headers, json=payload, timeout=180)
+    except requests.exceptions.Timeout:
+        return jsonify({"error": "TTS 合成超时，请稍后重试"}), 504
+    except requests.exceptions.RequestException as e:
+        return jsonify({"error": f"TTS 连接失败: {e}"}), 502
+
+    content_type = (upstream.headers.get("Content-Type") or "").lower()
+    if upstream.status_code >= 400:
+        msg = _upstream_error(upstream)
+        status = upstream.status_code if 400 <= upstream.status_code < 600 else 502
+        return jsonify({"error": f"TTS 请求失败 (HTTP {upstream.status_code}): {msg}"}), status
+
+    raw = upstream.content or b""
+    if not raw:
+        return jsonify({"error": "TTS 上游没有返回音频"}), 502
+
+    if "application/json" in content_type:
+        try:
+            msg = _upstream_error(upstream)
+        except Exception:
+            msg = ""
+        if not msg:
+            msg = (upstream.text or "")[:200]
+        return jsonify({"error": f"TTS 返回的不是音频: {msg or '未知错误'}"}), 502
+
+    if cfg["format"] == "pcm" and not raw.startswith(b"RIFF"):
+        try:
+            raw = _pcm_to_wav(raw)
+            content_type = "audio/wav"
+        except Exception as e:
+            return jsonify({"error": f"PCM 转 WAV 失败: {e}"}), 502
+    elif not content_type.startswith("audio/"):
+        content_type = "audio/wav"
+
+    resp = Response(raw, status=200, content_type=content_type)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 # ─── common prompt (通用提示词) ──────────────────────────────────
@@ -2221,7 +2401,8 @@ def reset_all():
         "font_size": 15, "messages_per_page": 20,
         "context_private": 500, "context_group": 500, "context_diary": 500,
         "encoding_input": "none", "encoding_output": "none",
-        "encoding_retry_max": ENCODING_RETRY_DEFAULT
+        "encoding_retry_max": ENCODING_RETRY_DEFAULT,
+        **TTS_DEFAULTS
     })
 
     # Reset common prompt
